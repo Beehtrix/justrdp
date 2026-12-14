@@ -10,8 +10,8 @@
 //! critically `earlyCapabilityFlags`, the EGFX gate — is a plain struct field filled by the caller.
 //! This module only serializes; it never decides a flag.
 
-use crate::cursor::ReadCursor;
-use crate::error::DecodeError;
+use crate::cursor::{HOLDS_NUL, ReadCursor, put_ansi_fixed, put_utf16_fixed, read_utf16_fixed};
+use crate::error::{DecodeError, EncodeError, u16_length};
 use crate::nego::SecurityProtocol;
 use crate::per;
 
@@ -164,24 +164,37 @@ pub const CHANNEL_OPTION_REMOTE_CONTROL_PERSISTENT: u32 = 0x0010_0000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelDef {
     /// The 8-byte on-wire name; the last byte is always the null terminator.
+    /// [`ClientNetworkData::encode_into`] refuses one with a byte other than NUL after a NUL.
     pub name: [u8; 8],
     /// `CHANNEL_OPTION_*` bits.
     pub options: u32,
 }
 
 impl ChannelDef {
-    /// Build a channel definition from an ASCII name of at most 7 characters. Returns `None` if
-    /// the name is too long or not ASCII.
-    pub fn new(name: &str, options: u32) -> Option<Self> {
-        if name.len() > 7 || !name.is_ascii() {
-            return None;
+    /// Build a channel definition from an ASCII name of at most 7 characters.
+    ///
+    /// Refused with [`EncodeError::InvalidField`] when the name is not ASCII or holds U+0000,
+    /// which the server reads as the name's end, and with [`EncodeError::TooLong`] when it is
+    /// past 7 characters.
+    pub fn new(name: &str, options: u32) -> Result<Self, EncodeError> {
+        if !name.is_ascii() {
+            return Err(EncodeError::InvalidField {
+                field: CHANNEL_NAME_FIELD,
+                reason: "not ASCII",
+            });
         }
-        let mut bytes = [0u8; 8];
-        bytes[..name.len()].copy_from_slice(name.as_bytes());
-        Some(Self {
-            name: bytes,
-            options,
-        })
+        let mut bytes = Vec::with_capacity(8);
+        put_ansi_fixed(&mut bytes, CHANNEL_NAME_FIELD, name, 8)?;
+        let mut name = [0u8; 8];
+        name.copy_from_slice(&bytes);
+        Ok(Self { name, options })
+    }
+
+    /// Whether a byte other than NUL follows a NUL in the name. The server reads the name up to
+    /// its first NUL, so such a name is not the one written.
+    pub fn name_holds_nul(&self) -> bool {
+        let end = self.name.iter().position(|&b| b == 0).unwrap_or(8);
+        self.name[end..].iter().any(|&b| b != 0)
     }
 
     /// The channel name as a string (bytes before the first null).
@@ -190,6 +203,8 @@ impl ChannelDef {
         core::str::from_utf8(&self.name[..end]).unwrap_or("")
     }
 }
+
+const CHANNEL_NAME_FIELD: &str = "CHANNEL_DEF.name";
 
 /// Client Core Data (TS_UD_CS_CORE, 0xC001). All policy-bearing fields are caller-supplied; the
 /// encoder always emits the optional chain through `serverSelectedProtocol` (the fields modern
@@ -207,8 +222,8 @@ pub struct ClientCoreData {
     pub keyboard_layout: u32,
     /// Client build number (informational).
     pub client_build: u32,
-    /// Client machine name (truncated to 15 UTF-16 units on the wire; `justrdp`'s connect layer
-    /// refuses a longer one, #671).
+    /// Client machine name, at most 15 UTF-16 code units: [`ClientCoreData::encode_into`] refuses
+    /// a longer one (#704), as `justrdp`'s connect layer does (#671).
     pub client_name: String,
     /// Keyboard type (e.g. [`KEYBOARD_TYPE_IBM_ENHANCED`]).
     pub keyboard_type: u32,
@@ -216,8 +231,9 @@ pub struct ClientCoreData {
     pub keyboard_subtype: u32,
     /// Number of function keys.
     pub keyboard_functional_keys_count: u32,
-    /// IME file name (usually empty; truncated to [`MAX_CORE_STRING_UNITS`] UTF-16 units on the
-    /// wire; `justrdp`'s connect layer refuses a longer one, #674).
+    /// IME file name (usually empty), at most [`MAX_CORE_STRING_UNITS`] UTF-16 code units:
+    /// [`ClientCoreData::encode_into`] refuses a longer one (#704), as `justrdp`'s connect layer
+    /// does (#674).
     pub ime_file_name: String,
     /// `postBeta2ColorDepth` (e.g. [`COLOR_DEPTH_8BPP`]); servers ignore it when
     /// `highColorDepth` is present. `justrdp::advertise` holds the values the core honours.
@@ -232,8 +248,9 @@ pub struct ClientCoreData {
     pub supported_color_depths: u16,
     /// **`earlyCapabilityFlags` — fully caller-controlled, all twelve flags** (ADR-0016).
     pub early_capability_flags: ClientEarlyCapabilityFlags,
-    /// `clientDigProductId` (informational, usually empty; truncated to [`MAX_CORE_STRING_UNITS`]
-    /// UTF-16 units on the wire; `justrdp`'s connect layer refuses a longer one, #674).
+    /// `clientDigProductId` (informational, usually empty), at most [`MAX_CORE_STRING_UNITS`]
+    /// UTF-16 code units: [`ClientCoreData::encode_into`] refuses a longer one (#704), as
+    /// `justrdp`'s connect layer does (#674).
     pub dig_product_id: String,
     /// `connectionType` (meaningful only with
     /// [`ClientEarlyCapabilityFlags::VALID_CONNECTION_TYPE`]).
@@ -251,27 +268,7 @@ pub const MAX_CORE_STRING_UNITS: usize = 31;
 
 const CORE_STRING_FIELD_LEN: usize = (MAX_CORE_STRING_UNITS + 1) * 2;
 
-/// Write `s` as UTF-16LE into exactly `total` bytes: truncated to `total/2 - 1` code units,
-/// zero-padded, always null-terminated.
-fn put_utf16_fixed(out: &mut Vec<u8>, s: &str, total: usize) {
-    let max_units = total / 2 - 1;
-    let mut written = 0;
-    for unit in s.encode_utf16().take(max_units) {
-        out.extend_from_slice(&unit.to_le_bytes());
-        written += 1;
-    }
-    out.extend(std::iter::repeat_n(0u8, (max_units - written) * 2));
-    out.extend_from_slice(&[0, 0]); // null terminator
-}
-
-/// Read a fixed UTF-16LE field of `total` bytes, trimming trailing nulls.
-fn read_utf16_fixed(cur: &mut ReadCursor<'_>, total: usize) -> Result<String, DecodeError> {
-    let bytes = cur.read_slice(total)?;
-    let (pairs, _odd_trailing_byte) = bytes.as_chunks::<2>();
-    let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
-    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-    Ok(String::from_utf16_lossy(&units[..end]))
-}
+const CLIENT_NAME_FIELD_LEN: usize = 32;
 
 impl Default for ClientCoreData {
     /// A sensible host-facing starting point that **advertises every early-capability flag
@@ -324,7 +321,17 @@ impl Default for ClientCoreData {
 
 impl ClientCoreData {
     /// Append the block body (without the user-data header) to `out`.
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    ///
+    /// Refused with [`EncodeError::TooLong`] when `client_name` is past 15 UTF-16 code units or
+    /// `ime_file_name` or `dig_product_id` past [`MAX_CORE_STRING_UNITS`], the most their
+    /// fixed fields carry with a null terminator, and with [`EncodeError::InvalidField`] when one
+    /// of the three holds U+0000, which would end it early; `out` is left as it was then.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let start = out.len();
+        self.write_into(out).inspect_err(|_| out.truncate(start))
+    }
+
+    fn write_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         out.extend_from_slice(&self.version.to_le_bytes());
         out.extend_from_slice(&self.desktop_width.to_le_bytes());
         out.extend_from_slice(&self.desktop_height.to_le_bytes());
@@ -332,11 +339,21 @@ impl ClientCoreData {
         out.extend_from_slice(&SAS_SEQUENCE_DEL.to_le_bytes());
         out.extend_from_slice(&self.keyboard_layout.to_le_bytes());
         out.extend_from_slice(&self.client_build.to_le_bytes());
-        put_utf16_fixed(out, &self.client_name, 32);
+        put_utf16_fixed(
+            out,
+            "TS_UD_CS_CORE.clientName",
+            &self.client_name,
+            CLIENT_NAME_FIELD_LEN,
+        )?;
         out.extend_from_slice(&self.keyboard_type.to_le_bytes());
         out.extend_from_slice(&self.keyboard_subtype.to_le_bytes());
         out.extend_from_slice(&self.keyboard_functional_keys_count.to_le_bytes());
-        put_utf16_fixed(out, &self.ime_file_name, CORE_STRING_FIELD_LEN);
+        put_utf16_fixed(
+            out,
+            "TS_UD_CS_CORE.imeFileName",
+            &self.ime_file_name,
+            CORE_STRING_FIELD_LEN,
+        )?;
         // Optional chain (each field requires all previous ones — MS-RDPBCGR 2.2.1.3.2):
         out.extend_from_slice(&self.post_beta2_color_depth.to_le_bytes());
         out.extend_from_slice(&self.client_product_id.to_le_bytes());
@@ -344,10 +361,16 @@ impl ClientCoreData {
         out.extend_from_slice(&self.high_color_depth.to_le_bytes());
         out.extend_from_slice(&self.supported_color_depths.to_le_bytes());
         out.extend_from_slice(&self.early_capability_flags.bits().to_le_bytes());
-        put_utf16_fixed(out, &self.dig_product_id, CORE_STRING_FIELD_LEN);
+        put_utf16_fixed(
+            out,
+            "TS_UD_CS_CORE.clientDigProductId",
+            &self.dig_product_id,
+            CORE_STRING_FIELD_LEN,
+        )?;
         out.push(self.connection_type);
         out.push(0); // pad1octet
         out.extend_from_slice(&self.server_selected_protocol.bits().to_le_bytes());
+        Ok(())
     }
 
     /// Decode a block body through `serverSelectedProtocol`, the shape
@@ -363,7 +386,7 @@ impl ClientCoreData {
         cur.read_u16_le()?; // SASSequence
         let keyboard_layout = cur.read_u32_le()?;
         let client_build = cur.read_u32_le()?;
-        let client_name = read_utf16_fixed(&mut cur, 32)?;
+        let client_name = read_utf16_fixed(&mut cur, CLIENT_NAME_FIELD_LEN)?;
         let keyboard_type = cur.read_u32_le()?;
         let keyboard_subtype = cur.read_u32_le()?;
         let keyboard_functional_keys_count = cur.read_u32_le()?;
@@ -443,12 +466,22 @@ pub struct ClientNetworkData {
 
 impl ClientNetworkData {
     /// Append the block body to `out`.
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    ///
+    /// Refused with [`EncodeError::InvalidField`], `out` untouched, when a channel name holds a
+    /// byte other than NUL after a NUL ([`ChannelDef::name_holds_nul`]).
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        if self.channels.iter().any(ChannelDef::name_holds_nul) {
+            return Err(EncodeError::InvalidField {
+                field: CHANNEL_NAME_FIELD,
+                reason: HOLDS_NUL,
+            });
+        }
         out.extend_from_slice(&(self.channels.len() as u32).to_le_bytes());
         for channel in &self.channels {
             out.extend_from_slice(&channel.name);
             out.extend_from_slice(&channel.options.to_le_bytes());
         }
+        Ok(())
     }
 
     /// Decode a block body.
@@ -495,26 +528,34 @@ pub struct ClientGccBlocks {
 
 /// Write one user-data block: TS_UD_HEADER (type LE, length LE including the 4-byte header)
 /// followed by the body.
-fn write_block(out: &mut Vec<u8>, block_type: u16, body: &[u8]) {
+fn write_block(out: &mut Vec<u8>, block_type: u16, body: &[u8]) -> Result<(), EncodeError> {
+    let length = u16_length("TS_UD_HEADER.length", body.len() + 4)?;
     out.extend_from_slice(&block_type.to_le_bytes());
-    out.extend_from_slice(&((body.len() + 4) as u16).to_le_bytes());
+    out.extend_from_slice(&length.to_le_bytes());
     out.extend_from_slice(body);
+    Ok(())
 }
 
 impl ClientGccBlocks {
     /// Encode all blocks (Core, Security, Network) back to back.
-    pub fn encode(&self) -> Vec<u8> {
+    ///
+    /// Refused with [`EncodeError::TooLong`] when a block is past the 65535 bytes its
+    /// `TS_UD_HEADER.length` carries, which only the Network block's channels can reach, or
+    /// when a Client Core Data string is past its fixed field, or with [`EncodeError::InvalidField`]
+    /// when one holds U+0000 ([`ClientCoreData::encode_into`]) or a channel name holds a byte other
+    /// than NUL after a NUL ([`ClientNetworkData::encode_into`]).
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         let mut out = Vec::with_capacity(256);
         let mut body = Vec::with_capacity(216);
-        self.core.encode_into(&mut body);
-        write_block(&mut out, CS_CORE, &body);
+        self.core.encode_into(&mut body)?;
+        write_block(&mut out, CS_CORE, &body)?;
         body.clear();
         self.security.encode_into(&mut body);
-        write_block(&mut out, CS_SECURITY, &body);
+        write_block(&mut out, CS_SECURITY, &body)?;
         body.clear();
-        self.network.encode_into(&mut body);
-        write_block(&mut out, CS_NET, &body);
-        out
+        self.network.encode_into(&mut body)?;
+        write_block(&mut out, CS_NET, &body)?;
+        Ok(out)
     }
 
     /// Decode a block sequence: the client's, as a relay host reads it through
@@ -733,15 +774,23 @@ const REQUEST_CONNECT_PDU_SIZE: usize = 12;
 /// Encode a GCC Conference Create Request wrapping `blocks` — the `userData` payload of the MCS
 /// Connect-Initial. The wrapper bytes (T.124 key, conference name "1", the "Duca" H.221 key)
 /// are protocol constants fixed by MS-RDPBCGR 3.2.5.3.3.
-pub fn encode_conference_create_request(blocks: &ClientGccBlocks) -> Vec<u8> {
-    let gcc = blocks.encode();
+///
+/// Refused as [`ClientGccBlocks::encode`] refuses, and with [`EncodeError::TooLong`] when the
+/// blocks encode past what the 15-bit PER length of the `connectPDU` carries: [`per::MAX_LENGTH`]
+/// less the 12 bytes of its fixed prefix.
+pub fn encode_conference_create_request(blocks: &ClientGccBlocks) -> Result<Vec<u8>, EncodeError> {
+    let gcc = blocks.encode()?;
     let mut out = Vec::with_capacity(gcc.len() + 24);
     // ConnectData::Key — CHOICE object (0), then the T.124 OBJECT IDENTIFIER.
     per::write_choice(&mut out, 0);
     per::write_object_id(&mut out, T124_OBJECT_ID);
     // ConnectData::connectPDU length. Mirrors the oracle: the fixed prefix + the gcc bytes
     // (the gcc length determinant itself is not counted; receivers ignore this field).
-    per::write_length(&mut out, (gcc.len() + REQUEST_CONNECT_PDU_SIZE) as u16);
+    per::write_length(
+        &mut out,
+        "ConnectData.connectPDU",
+        gcc.len() + REQUEST_CONNECT_PDU_SIZE,
+    )?;
     // ConnectGCCPDU CHOICE: conferenceCreateRequest, with the optional userData selected.
     per::write_choice(&mut out, CONFERENCE_CREATE_REQUEST_CHOICE);
     per::write_choice(&mut out, USER_DATA_SELECTION);
@@ -752,9 +801,9 @@ pub fn encode_conference_create_request(blocks: &ClientGccBlocks) -> Vec<u8> {
     out.push(USER_DATA_NUMBER_OF_SETS);
     per::write_choice(&mut out, H221_NON_STANDARD_CHOICE);
     per::write_octet_string(&mut out, b"Duca", 4).expect("\"Duca\" satisfies SIZE >= 4");
-    per::write_length(&mut out, gcc.len() as u16);
+    per::write_length(&mut out, "UserData.value", gcc.len())?;
     out.extend_from_slice(&gcc);
-    out
+    Ok(out)
 }
 
 /// Decode a GCC Conference Create Request, the `userData` of the MCS Connect-Initial, and return
@@ -886,6 +935,34 @@ impl ConferenceCreateResponse {
         let blocks = ServerGccBlocks::decode(cur.read_slice(cur.remaining())?)?;
         Ok(Self { node_id, blocks })
     }
+}
+
+#[cfg(test)]
+pub(crate) fn blocks_with_channels(channels: usize) -> ClientGccBlocks {
+    ClientGccBlocks {
+        core: ClientCoreData::default(),
+        security: ClientSecurityData::default(),
+        network: ClientNetworkData {
+            channels: vec![
+                ChannelDef::new("ch", CHANNEL_OPTION_INITIALIZED)
+                    .expect("\"ch\" fits 7 bytes");
+                channels
+            ],
+        },
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn connect_pdu_len(blocks: &ClientGccBlocks) -> usize {
+    blocks.encode().unwrap().len() + REQUEST_CONNECT_PDU_SIZE
+}
+
+#[cfg(test)]
+pub(crate) fn most_channels_within_the_connect_pdu_length() -> usize {
+    (0..)
+        .take_while(|&n| connect_pdu_len(&blocks_with_channels(n)) <= usize::from(per::MAX_LENGTH))
+        .last()
+        .expect("no channels fit")
 }
 
 #[cfg(test)]
@@ -1026,11 +1103,61 @@ mod tests {
     fn client_core_data_round_trips() {
         let core = core_data();
         let mut body = Vec::new();
-        core.encode_into(&mut body);
+        core.encode_into(&mut body).unwrap();
         // 212 bytes: the fixed part (128) + the optional chain through serverSelectedProtocol
         // (84 — post-beta2 depth through the 4-byte protocol echo).
         assert_eq!(body.len(), 212);
         assert_eq!(ClientCoreData::decode(&body).unwrap(), core);
+    }
+
+    type StringField = fn(&mut ClientCoreData) -> &mut String;
+
+    #[test]
+    fn a_core_string_past_its_fixed_field_is_refused_and_writes_nothing() {
+        let fields: [(&str, usize, StringField); 3] = [
+            ("TS_UD_CS_CORE.clientName", 15, |c| &mut c.client_name),
+            ("TS_UD_CS_CORE.imeFileName", MAX_CORE_STRING_UNITS, |c| {
+                &mut c.ime_file_name
+            }),
+            (
+                "TS_UD_CS_CORE.clientDigProductId",
+                MAX_CORE_STRING_UNITS,
+                |c| &mut c.dig_product_id,
+            ),
+        ];
+        for (field, max, string) in fields {
+            let mut core = core_data();
+            // A surrogate pair counts two code units, the unit the field holds.
+            *string(&mut core) = "\u{1F600}".repeat(max / 2) + &"n".repeat(max % 2);
+            let mut body = vec![0xEE];
+            core.encode_into(&mut body).unwrap();
+            assert_eq!(body.len(), 1 + 212, "{field}");
+            assert_eq!(ClientCoreData::decode(&body[1..]).unwrap(), core, "{field}");
+
+            string(&mut core).push('n');
+            let mut refused = vec![0xEE];
+            assert_eq!(
+                core.encode_into(&mut refused),
+                Err(EncodeError::TooLong {
+                    field,
+                    len: max + 1,
+                    max,
+                })
+            );
+            assert_eq!(refused, [0xEE], "{field}: nothing is written");
+            assert_eq!(
+                ClientGccBlocks {
+                    core,
+                    ..client_blocks()
+                }
+                .encode(),
+                Err(EncodeError::TooLong {
+                    field,
+                    len: max + 1,
+                    max,
+                })
+            );
+        }
     }
 
     #[test]
@@ -1040,13 +1167,13 @@ mod tests {
         let mut core = core_data();
         core.early_capability_flags = ClientEarlyCapabilityFlags::from_bits(0x0FFF);
         let mut body = Vec::new();
-        core.encode_into(&mut body);
+        core.encode_into(&mut body).unwrap();
         let decoded = ClientCoreData::decode(&body).unwrap();
         assert_eq!(decoded.early_capability_flags.bits(), 0x0FFF);
 
         core.early_capability_flags = ClientEarlyCapabilityFlags::empty();
         body.clear();
-        core.encode_into(&mut body);
+        core.encode_into(&mut body).unwrap();
         assert_eq!(
             ClientCoreData::decode(&body)
                 .unwrap()
@@ -1068,7 +1195,7 @@ mod tests {
             "the default must advertise the Set Error Info PDU support flag"
         );
         let mut body = Vec::new();
-        core.encode_into(&mut body);
+        core.encode_into(&mut body).unwrap();
         assert!(
             ClientCoreData::decode(&body)
                 .unwrap()
@@ -1114,7 +1241,7 @@ mod tests {
                 ],
             },
         };
-        let bytes = blocks.encode();
+        let bytes = blocks.encode().unwrap();
         let decoded = ClientGccBlocks::decode(&bytes).unwrap();
         assert_eq!(decoded, blocks);
         assert_eq!(decoded.network.channels[0].name_str(), "cliprdr");
@@ -1123,14 +1250,70 @@ mod tests {
     #[test]
     fn conference_create_request_decode_reads_what_the_encoder_writes() {
         let blocks = client_blocks();
-        let bytes = encode_conference_create_request(&blocks);
+        let bytes = encode_conference_create_request(&blocks).unwrap();
         assert_eq!(decode_conference_create_request(&bytes), Ok(blocks));
+    }
+
+    #[test]
+    fn a_user_data_block_past_its_16_bit_length_is_refused() {
+        // TS_UD_HEADER 4, channelCount 4, then 12 bytes per CHANNEL_DEF.
+        let network_block = |channels: usize| 4 + 4 + 12 * channels;
+        let most = (0xFFFF - 8) / 12;
+        let bytes = blocks_with_channels(most).encode().unwrap();
+        let network = &bytes[bytes.len() - network_block(most)..];
+        assert_eq!(&network[..2], &CS_NET.to_le_bytes());
+        assert_eq!(
+            &network[2..4],
+            &u16::try_from(network_block(most)).unwrap().to_le_bytes()
+        );
+        assert_eq!(
+            ClientGccBlocks::decode(&bytes).unwrap_err(),
+            DecodeError::InvalidField {
+                field: "channelCount",
+                reason: "more than 31 static channels",
+            },
+            "the decoder reads the block whole and refuses its channel count, not its length"
+        );
+
+        assert_eq!(
+            blocks_with_channels(most + 1).encode(),
+            Err(EncodeError::TooLong {
+                field: "TS_UD_HEADER.length",
+                len: network_block(most + 1),
+                max: 0xFFFF,
+            })
+        );
+    }
+
+    #[test]
+    fn a_conference_create_request_past_the_15_bit_connect_pdu_length_is_refused() {
+        let fits = most_channels_within_the_connect_pdu_length();
+        let (most, one_more) = (blocks_with_channels(fits), blocks_with_channels(fits + 1));
+        assert!(
+            connect_pdu_len(&most) > 0x7FFF - 12,
+            "a channel is 12 bytes"
+        );
+
+        let bytes = encode_conference_create_request(&most).unwrap();
+        let mut cur = ReadCursor::new(&bytes[7..], "connectPDU length");
+        assert_eq!(
+            usize::from(per::read_length(&mut cur).unwrap()),
+            connect_pdu_len(&most)
+        );
+        assert_eq!(
+            encode_conference_create_request(&one_more),
+            Err(EncodeError::TooLong {
+                field: "ConnectData.connectPDU",
+                len: connect_pdu_len(&one_more),
+                max: 0x7FFF,
+            })
+        );
     }
 
     #[test]
     fn a_conference_create_request_whose_blocks_length_disagrees_is_a_decode_error() {
         let blocks = client_blocks();
-        let good = encode_conference_create_request(&blocks);
+        let good = encode_conference_create_request(&blocks).unwrap();
         let len_at = 21;
         let declared = usize::from(u16::from_be_bytes([good[len_at], good[len_at + 1]]) & 0x3FFF);
         assert_eq!(declared, good.len() - len_at - 2);
@@ -1156,7 +1339,7 @@ mod tests {
     #[test]
     fn a_conference_create_request_with_another_wrapper_is_a_decode_error() {
         let blocks = client_blocks();
-        let good = encode_conference_create_request(&blocks);
+        let good = encode_conference_create_request(&blocks).unwrap();
         let invalid = |field, reason| DecodeError::InvalidField { field, reason };
         for (offset, value, err) in [
             (
@@ -1230,10 +1413,64 @@ mod tests {
     }
 
     #[test]
-    fn channel_def_rejects_long_or_non_ascii_names() {
-        assert!(ChannelDef::new("rdpdr", 0).is_some());
-        assert!(ChannelDef::new("eightcha", 0).is_none()); // 8 chars: too long
-        assert!(ChannelDef::new("채널", 0).is_none());
+    fn channel_def_refuses_a_long_non_ascii_or_nul_name() {
+        let def = ChannelDef::new("rdpdr", 0).unwrap();
+        assert_eq!(def.name, *b"rdpdr\0\0\0");
+        assert_eq!(def.name_str(), "rdpdr");
+        assert_eq!(ChannelDef::new("sevench", 0).unwrap().name, *b"sevench\0");
+        assert_eq!(
+            ChannelDef::new("eightcha", 0),
+            Err(EncodeError::TooLong {
+                field: "CHANNEL_DEF.name",
+                len: 8,
+                max: 7,
+            })
+        );
+        assert_eq!(
+            ChannelDef::new("채널", 0),
+            Err(EncodeError::InvalidField {
+                field: "CHANNEL_DEF.name",
+                reason: "not ASCII",
+            })
+        );
+        for name in ["a\0b", "\0", "ab\0"] {
+            assert_eq!(
+                ChannelDef::new(name, 0),
+                Err(EncodeError::InvalidField {
+                    field: "CHANNEL_DEF.name",
+                    reason: "holds U+0000, which the decoder reads as the string's end",
+                }),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn client_network_data_refuses_a_name_with_a_byte_after_a_nul_and_writes_nothing() {
+        let good = ChannelDef::new("cliprdr", CHANNEL_OPTION_INITIALIZED).unwrap();
+        let bad = ChannelDef {
+            name: *b"a\0b\0\0\0\0\0",
+            options: CHANNEL_OPTION_INITIALIZED,
+        };
+        let mut out = vec![0xEE];
+        assert_eq!(
+            ClientNetworkData {
+                channels: vec![good.clone(), bad],
+            }
+            .encode_into(&mut out),
+            Err(EncodeError::InvalidField {
+                field: "CHANNEL_DEF.name",
+                reason: "holds U+0000, which the decoder reads as the string's end",
+            })
+        );
+        assert_eq!(out, [0xEE]);
+
+        let data = ClientNetworkData {
+            channels: vec![good],
+        };
+        let mut out = Vec::new();
+        data.encode_into(&mut out).unwrap();
+        assert_eq!(ClientNetworkData::decode(&out), Ok(data));
     }
 
     #[test]
@@ -1394,9 +1631,42 @@ mod tests {
         }
 
         #[test]
+        fn client_core_data_refuses_exactly_the_strings_past_their_fields(
+            client_name in "[A-Za-z0-9]{0,20}",
+            ime_file_name in "[A-Za-z0-9]{0,40}",
+            dig_product_id in "[A-Za-z0-9]{0,40}",
+        ) {
+            let core = ClientCoreData {
+                client_name,
+                ime_file_name,
+                dig_product_id,
+                ..ClientCoreData::default()
+            };
+            let refusal = [
+                ("TS_UD_CS_CORE.clientName", &core.client_name, 15),
+                ("TS_UD_CS_CORE.imeFileName", &core.ime_file_name, MAX_CORE_STRING_UNITS),
+                ("TS_UD_CS_CORE.clientDigProductId", &core.dig_product_id, MAX_CORE_STRING_UNITS),
+            ]
+            .into_iter()
+            .find(|(_, s, max)| s.len() > *max)
+            .map(|(field, s, max)| EncodeError::TooLong { field, len: s.len(), max });
+            let mut body = Vec::new();
+            match refusal {
+                None => {
+                    prop_assert_eq!(core.encode_into(&mut body), Ok(()));
+                    prop_assert_eq!(ClientCoreData::decode(&body), Ok(core));
+                }
+                Some(refusal) => {
+                    prop_assert_eq!(core.encode_into(&mut body), Err(refusal));
+                    prop_assert!(body.is_empty());
+                }
+            }
+        }
+
+        #[test]
         fn conference_create_request_round_trips(blocks in arb_client_gcc_blocks()) {
             prop_assert_eq!(
-                decode_conference_create_request(&encode_conference_create_request(&blocks)),
+                decode_conference_create_request(&encode_conference_create_request(&blocks).unwrap()),
                 Ok(blocks)
             );
         }
@@ -1427,6 +1697,42 @@ mod tests {
             body in proptest::collection::vec(any::<u8>(), 0..=512),
         ) {
             let _ = ClientSecurityData::decode(&body);
+        }
+
+        #[test]
+        fn client_network_data_refuses_exactly_a_name_the_server_reads_shorter(
+            channels in proptest::collection::vec(
+                (proptest::array::uniform8(prop_oneof![Just(0u8), any::<u8>()]), any::<u32>()),
+                0..=4,
+            ),
+        ) {
+            let data = ClientNetworkData {
+                channels: channels
+                    .into_iter()
+                    .map(|(name, options)| ChannelDef { name, options })
+                    .collect(),
+            };
+            let read_shorter = data.channels.iter().any(|c| {
+                let mut read = [0u8; 8];
+                for (slot, &b) in read.iter_mut().zip(c.name.iter().take_while(|&&b| b != 0)) {
+                    *slot = b;
+                }
+                read != c.name
+            });
+            let mut out = Vec::new();
+            if read_shorter {
+                prop_assert_eq!(
+                    data.encode_into(&mut out),
+                    Err(EncodeError::InvalidField {
+                        field: "CHANNEL_DEF.name",
+                        reason: "holds U+0000, which the decoder reads as the string's end",
+                    })
+                );
+                prop_assert!(out.is_empty());
+            } else {
+                prop_assert_eq!(data.encode_into(&mut out), Ok(()));
+                prop_assert_eq!(ClientNetworkData::decode(&out), Ok(data));
+            }
         }
 
         #[test]

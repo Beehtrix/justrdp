@@ -46,13 +46,13 @@ impl core::error::Error for DecodeError {}
 /// An error raised while encoding a PDU whose field the wire format cannot carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EncodeError {
-    /// `field` holds `len` units and its length prefix admits at most `max`.
+    /// `field` holds `len` units and its length prefix, count or fixed width admits at most `max`.
     TooLong {
-        /// The field whose length prefix overflows.
+        /// The field that cannot carry it.
         field: &'static str,
         /// The field's length.
         len: usize,
-        /// The largest length the prefix admits.
+        /// The largest length the field admits.
         max: usize,
     },
     /// `field` is a constrained integer whose `value` is below the `base` it is written as an
@@ -65,8 +65,8 @@ pub enum EncodeError {
         /// The lower bound of its range.
         base: u16,
     },
-    /// `field` holds a value the wire format refuses, which the decoder of that PDU would refuse
-    /// too.
+    /// `field` holds a value the wire format refuses: one the decoder of that PDU would refuse
+    /// too, or would read back as another value.
     InvalidField {
         /// The field whose value is refused.
         field: &'static str,
@@ -85,10 +85,7 @@ impl core::fmt::Display for EncodeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             EncodeError::TooLong { field, len, max } => {
-                write!(
-                    f,
-                    "{field} is {len} long, and its length prefix admits {max}"
-                )
+                write!(f, "{field} is {len} long, and its field admits {max}")
             }
             EncodeError::BelowBase { field, value, base } => {
                 write!(f, "{field} is {value}, below its base {base}")
@@ -103,6 +100,17 @@ impl core::fmt::Display for EncodeError {
 }
 
 impl core::error::Error for EncodeError {}
+
+pub(crate) fn per_length(field: &'static str, len: usize) -> Result<u16, EncodeError> {
+    u16::try_from(len)
+        .ok()
+        .filter(|&length| length <= crate::per::MAX_LENGTH)
+        .ok_or(EncodeError::TooLong {
+            field,
+            len,
+            max: usize::from(crate::per::MAX_LENGTH),
+        })
+}
 
 pub(crate) fn u16_length(field: &'static str, len: usize) -> Result<u16, EncodeError> {
     u16::try_from(len).map_err(|_| EncodeError::TooLong {

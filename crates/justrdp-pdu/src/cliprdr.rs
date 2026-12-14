@@ -4,8 +4,8 @@
 //! Monitor Ready, then client Capabilities and a Format List, answered by a Format List
 //! Response.
 
-use crate::cursor::ReadCursor;
-use crate::error::DecodeError;
+use crate::cursor::{ReadCursor, put_utf16_fixed, put_utf16_nul, refuse_nul};
+use crate::error::{DecodeError, EncodeError};
 
 /// The static channel name (2.1).
 pub const CHANNEL_NAME: &str = "cliprdr";
@@ -86,6 +86,8 @@ const FILE_DESCRIPTOR_SIZE: usize = 592;
 const FILE_NAME_BYTES: usize = 520;
 /// The most UTF-16 code units a descriptor's name holds before its NUL.
 pub const FILE_NAME_MAX_UNITS: usize = FILE_NAME_BYTES / 2 - 1;
+const CLSID_SIZEL_POINTL_BYTES: usize = 16 + 8 + 8;
+const CREATION_AND_ACCESS_TIME_BYTES: usize = 8 + 8;
 
 /// One file in a `CLIPRDR_FILELIST` (2.2.5.2.3.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,24 +507,44 @@ pub fn encode_capabilities(general: GeneralCapability) -> Vec<u8> {
 }
 
 /// Encode a Format List PDU. With `long_format_names` each name is NUL-terminated UTF-16;
-/// otherwise each is a 32-byte UTF-16 field, truncated to 15 code units.
-pub fn encode_format_list(formats: &[Format], long_format_names: bool) -> Vec<u8> {
+/// otherwise each is a 32-byte UTF-16 field, cut to its first 15 code units that end a character
+/// (`[MS-RDPECLIP]` 2.2.3.1.1.1).
+///
+/// Refused with [`EncodeError::InvalidField`] when a name holds U+0000, which the receiver reads
+/// as the name's end, in either form: in a long list the units after it would be read as another
+/// format.
+pub fn encode_format_list(
+    formats: &[Format],
+    long_format_names: bool,
+) -> Result<Vec<u8>, EncodeError> {
     let mut body = Vec::new();
     for format in formats {
         body.extend_from_slice(&format.id.to_le_bytes());
-        let units = format.name.encode_utf16();
         if long_format_names {
-            body.extend(units.chain([0]).flat_map(u16::to_le_bytes));
+            put_utf16_nul(
+                &mut body,
+                "CLIPRDR_LONG_FORMAT_NAME.wszFormatName",
+                &format.name,
+            )?;
         } else {
-            let mut field = [0u8; SHORT_NAME_BYTES];
-            let kept = units.take(SHORT_NAME_BYTES / 2 - 1);
-            for (slot, unit) in field.as_chunks_mut::<2>().0.iter_mut().zip(kept) {
-                *slot = unit.to_le_bytes();
-            }
-            body.extend_from_slice(&field);
+            let field = "CLIPRDR_SHORT_FORMAT_NAME.formatName";
+            refuse_nul(field, &format.name)?;
+            put_utf16_fixed(&mut body, field, short_name(&format.name), SHORT_NAME_BYTES)?;
         }
     }
-    with_header(CB_FORMAT_LIST, 0, body)
+    Ok(with_header(CB_FORMAT_LIST, 0, body))
+}
+
+fn short_name(name: &str) -> &str {
+    let mut units = 0;
+    let end = name
+        .char_indices()
+        .find(|&(_, c)| {
+            units += c.len_utf16();
+            units > SHORT_NAME_BYTES / 2 - 1
+        })
+        .map_or(name.len(), |(at, _)| at);
+    &name[..end]
 }
 
 /// Encode a Format Data Request PDU.
@@ -615,30 +637,31 @@ pub fn is_contained_file_name(name: &str) -> bool {
             .any(|part| part.is_empty() || part == "." || part == "..")
 }
 
-/// `CLIPRDR_FILELIST` data for `files`. A name longer than 259 UTF-16 code units is cut.
-pub fn encode_file_list(files: &[FileDescriptor]) -> Vec<u8> {
+/// `CLIPRDR_FILELIST` data for `files`.
+///
+/// Refused with [`EncodeError::TooLong`] when a name is past [`FILE_NAME_MAX_UNITS`] UTF-16 code
+/// units, the most its 520-byte field carries with a null terminator, and with
+/// [`EncodeError::InvalidField`] when a name holds U+0000, which would end it early.
+pub fn encode_file_list(files: &[FileDescriptor]) -> Result<Vec<u8>, EncodeError> {
     let mut out = Vec::with_capacity(4 + files.len() * FILE_DESCRIPTOR_SIZE);
     out.extend_from_slice(&(files.len() as u32).to_le_bytes());
     for file in files {
-        let mut d = [0u8; FILE_DESCRIPTOR_SIZE];
-        d[0..4].copy_from_slice(&file.flags.to_le_bytes());
-        d[36..40].copy_from_slice(&file.attributes.to_le_bytes());
-        d[56..64].copy_from_slice(&file.last_write_time.to_le_bytes());
+        out.extend_from_slice(&file.flags.to_le_bytes());
+        out.extend_from_slice(&[0; CLSID_SIZEL_POINTL_BYTES]);
+        out.extend_from_slice(&file.attributes.to_le_bytes());
+        out.extend_from_slice(&[0; CREATION_AND_ACCESS_TIME_BYTES]);
+        out.extend_from_slice(&file.last_write_time.to_le_bytes());
         let size = file.size.unwrap_or(0);
-        d[64..68].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
-        d[68..72].copy_from_slice(&(size as u32).to_le_bytes());
-        let name = file.name.encode_utf16().take(FILE_NAME_MAX_UNITS);
-        for (slot, unit) in d[72..72 + FILE_NAME_BYTES]
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .zip(name)
-        {
-            *slot = unit.to_le_bytes();
-        }
-        out.extend_from_slice(&d);
+        out.extend_from_slice(&((size >> 32) as u32).to_le_bytes());
+        out.extend_from_slice(&(size as u32).to_le_bytes());
+        put_utf16_fixed(
+            &mut out,
+            "CLIPRDR_FILEDESCRIPTOR.fileName",
+            &file.name,
+            FILE_NAME_BYTES,
+        )?;
     }
-    out
+    Ok(out)
 }
 
 /// Encode a File Contents Request PDU.
@@ -797,11 +820,11 @@ mod tests {
     #[test]
     fn format_lists_encode_as_freerdp_sends_them() {
         assert_eq!(
-            encode_format_list(&[], true),
+            encode_format_list(&[], true).unwrap(),
             [0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
         );
         assert_eq!(
-            encode_format_list(&[unicode_text()], true),
+            encode_format_list(&[unicode_text()], true).unwrap(),
             [
                 0x02, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00
             ]
@@ -811,7 +834,7 @@ mod tests {
     #[test]
     fn long_format_lists_round_trip() {
         let formats = vec![unicode_text(), named(0xC0A1, "HTML Format"), named(7, "")];
-        let encoded = encode_format_list(&formats, true);
+        let encoded = encode_format_list(&formats, true).unwrap();
         assert_eq!(
             ClipboardPdu::decode(&encoded, true).unwrap(),
             ClipboardPdu::FormatList(formats)
@@ -821,7 +844,7 @@ mod tests {
     #[test]
     fn short_format_lists_round_trip() {
         let formats = vec![unicode_text(), named(0xC0A1, "Rich Text")];
-        let encoded = encode_format_list(&formats, false);
+        let encoded = encode_format_list(&formats, false).unwrap();
         assert_eq!(encoded.len(), HEADER_SIZE + 2 * SHORT_FORMAT_NAME_SIZE);
         assert_eq!(
             ClipboardPdu::decode(&encoded, false).unwrap(),
@@ -832,11 +855,54 @@ mod tests {
     /// A short name keeps 15 code units and its terminator.
     #[test]
     fn a_long_name_is_truncated_in_a_short_list() {
-        let encoded = encode_format_list(&[named(0xC0A2, "Rich Text Format Extra")], false);
+        let encoded =
+            encode_format_list(&[named(0xC0A2, "Rich Text Format Extra")], false).unwrap();
         assert_eq!(
             ClipboardPdu::decode(&encoded, false).unwrap(),
             ClipboardPdu::FormatList(vec![named(0xC0A2, "Rich Text Forma")])
         );
+    }
+
+    #[test]
+    fn a_short_name_is_cut_where_a_character_ends() {
+        let name = format!("{}\u{1F600}", "a".repeat(14));
+        let encoded = encode_format_list(&[named(0xC0A2, &name)], false).unwrap();
+        assert_eq!(encoded.len(), HEADER_SIZE + SHORT_FORMAT_NAME_SIZE);
+        assert_eq!(
+            ClipboardPdu::decode(&encoded, false).unwrap(),
+            ClipboardPdu::FormatList(vec![named(0xC0A2, &"a".repeat(14))])
+        );
+    }
+
+    #[test]
+    fn a_long_format_name_holding_u0000_is_refused() {
+        let formats = [named(0xC0A7, "a\0bc"), named(0xC0A8, "X")];
+        assert_eq!(
+            encode_format_list(&formats, true),
+            Err(EncodeError::InvalidField {
+                field: "CLIPRDR_LONG_FORMAT_NAME.wszFormatName",
+                reason: "holds U+0000, which the decoder reads as the string's end",
+            })
+        );
+        let formats = [named(0xC0A7, "a.bc"), named(0xC0A8, "X")];
+        assert_eq!(
+            ClipboardPdu::decode(&encode_format_list(&formats, true).unwrap(), true).unwrap(),
+            ClipboardPdu::FormatList(formats.to_vec())
+        );
+    }
+
+    #[test]
+    fn a_short_format_name_holding_u0000_is_refused() {
+        for name in ["a\0b", "\0", &format!("{}\0", "a".repeat(15))] {
+            assert_eq!(
+                encode_format_list(&[unicode_text(), named(0xC0A7, name)], false),
+                Err(EncodeError::InvalidField {
+                    field: "CLIPRDR_SHORT_FORMAT_NAME.formatName",
+                    reason: "holds U+0000, which the decoder reads as the string's end",
+                }),
+                "{name:?}"
+            );
+        }
     }
 
     /// Windows sends a 16-character short name with no terminator (FreeRDP
@@ -895,7 +961,7 @@ mod tests {
     fn a_long_list_is_allocated_exactly() {
         let formats: Vec<Format> = (0..5).map(|i| named(0xC100 + i, "F")).collect();
         let ClipboardPdu::FormatList(decoded) =
-            ClipboardPdu::decode(&encode_format_list(&formats, true), true).unwrap()
+            ClipboardPdu::decode(&encode_format_list(&formats, true).unwrap(), true).unwrap()
         else {
             panic!("a Format List");
         };
@@ -1150,7 +1216,7 @@ mod tests {
             file("dir\\small.txt", Some(12)),
             file("파일.txt", None),
         ];
-        let data = encode_file_list(&files);
+        let data = encode_file_list(&files).unwrap();
         assert_eq!(data.len(), 4 + 3 * FILE_DESCRIPTOR_SIZE);
         assert_eq!(decode_file_list(&data).unwrap(), files);
     }
@@ -1158,7 +1224,7 @@ mod tests {
     /// The field layout of 2.2.5.2.3.1, checked byte by byte on one descriptor.
     #[test]
     fn a_file_descriptor_is_laid_out_as_the_spec_says() {
-        let data = encode_file_list(&[file("a", Some(0x1_0000_0002))]);
+        let data = encode_file_list(&[file("a", Some(0x1_0000_0002))]).unwrap();
         assert_eq!(&data[..4], &1u32.to_le_bytes());
         let d = &data[4..];
         assert_eq!(
@@ -1175,14 +1241,47 @@ mod tests {
     }
 
     #[test]
+    fn a_file_name_past_its_field_is_refused() {
+        // A surrogate pair counts two code units, the unit the field holds.
+        let name = "\u{1F600}".repeat(FILE_NAME_MAX_UNITS / 2) + "n";
+        assert_eq!(name.encode_utf16().count(), FILE_NAME_MAX_UNITS);
+        let files = vec![file("a", None), file(&name, Some(1))];
+        let data = encode_file_list(&files).unwrap();
+        assert_eq!(data.len(), 4 + 2 * FILE_DESCRIPTOR_SIZE);
+        assert_eq!(decode_file_list(&data).unwrap(), files);
+
+        let files = vec![file("a", None), file(&(name + "n"), Some(1))];
+        assert_eq!(
+            encode_file_list(&files),
+            Err(EncodeError::TooLong {
+                field: "CLIPRDR_FILEDESCRIPTOR.fileName",
+                len: FILE_NAME_MAX_UNITS + 1,
+                max: FILE_NAME_MAX_UNITS,
+            })
+        );
+    }
+
+    #[test]
+    fn a_file_name_holding_u0000_is_refused() {
+        let files = vec![file("a", None), file("a\0b.txt", Some(1))];
+        assert_eq!(
+            encode_file_list(&files),
+            Err(EncodeError::InvalidField {
+                field: "CLIPRDR_FILEDESCRIPTOR.fileName",
+                reason: "holds U+0000, which the decoder reads as the string's end",
+            })
+        );
+    }
+
+    #[test]
     fn a_file_list_must_hold_exactly_its_items() {
-        let mut data = encode_file_list(&[file("a", None)]);
+        let mut data = encode_file_list(&[file("a", None)]).unwrap();
         data.push(0);
         assert!(decode_file_list(&data).is_err());
         data.truncate(data.len() - 2);
         assert!(decode_file_list(&data).is_err());
         assert!(decode_file_list(&[1, 0, 0]).is_err());
-        let mut two = encode_file_list(&[file("a", None)]);
+        let mut two = encode_file_list(&[file("a", None)]).unwrap();
         two[0] = 2;
         assert!(decode_file_list(&two).is_err());
         assert_eq!(decode_file_list(&0u32.to_le_bytes()).unwrap(), Vec::new());
@@ -1190,7 +1289,7 @@ mod tests {
 
     #[test]
     fn a_file_name_without_its_terminator_is_refused() {
-        let mut data = encode_file_list(&[file("a", None)]);
+        let mut data = encode_file_list(&[file("a", None)]).unwrap();
         let name = 4 + 72;
         for b in &mut data[name..name + FILE_NAME_BYTES] {
             *b = b'a';
@@ -1206,13 +1305,13 @@ mod tests {
             "", "..", "..\\x", "a\\..\\b", "a/../b", ".", "a\\.\\b", "\\x", "/x", "C:x",
             "a:stream", "a\\",
         ] {
-            let data = encode_file_list(&[file("ok", None), file(name, None)]);
+            let data = encode_file_list(&[file("ok", None), file(name, None)]).unwrap();
             assert!(
                 decode_file_list(&data).is_err(),
                 "{name:?} should be refused"
             );
         }
-        let data = encode_file_list(&[file("dir\\sub\\f.txt", None), file("..x", None)]);
+        let data = encode_file_list(&[file("dir\\sub\\f.txt", None), file("..x", None)]).unwrap();
         assert!(decode_file_list(&data).is_ok());
     }
 

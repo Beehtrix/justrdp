@@ -206,6 +206,14 @@ pub enum ConnectConfigError {
         /// Why.
         reason: &'static str,
     },
+    /// A [`ConnectConfig`] string written null-terminated holds U+0000, which the server reads as
+    /// the string's end: a Client Info string, `core.client_name`, `core.ime_file_name`,
+    /// `core.dig_product_id`, a time zone name, or a `channels` name with a byte other than NUL
+    /// after a NUL ([`gcc::ChannelDef::name_holds_nul`]).
+    Nul {
+        /// The [`ConnectConfig`] field.
+        field: &'static str,
+    },
     /// A [`ConnectConfig`] value, or the [`SessionConfig::capabilities`] a session is built with,
     /// longer than its place on the wire carries.
     ///
@@ -263,6 +271,12 @@ impl core::fmt::Display for ConnectConfigError {
             ),
             Self::PersistentBitmap { index, reason } => {
                 write!(f, "persistent bitmap {index} cannot be cached: {reason}")
+            }
+            Self::Nul { field } => {
+                write!(
+                    f,
+                    "{field} holds U+0000, which the server reads as the string's end"
+                )
             }
             Self::TooLong {
                 field,
@@ -365,7 +379,10 @@ pub fn check_correlation_id(id: [u8; 16]) -> Result<(), ConnectConfigError> {
 /// name past [`client_info::MAX_TIME_ZONE_NAME_UNITS`], more than [`gcc::MAX_STATIC_CHANNELS`]
 /// channels, a Bitmap Codecs set with more than [`capability::MAX_BITMAP_CODECS`] codecs, or
 /// capability sets whose Confirm Active, with the security header Standard RDP Security adds, is
-/// past the 0x7FFF bytes of a Send Data Request's user data.
+/// past the 0x7FFF bytes of a Send Data Request's user data; and a Client Info string,
+/// `core.client_name`, `core.ime_file_name`, `core.dig_product_id` or time zone name holding
+/// U+0000, or a channel name with a byte other than NUL after a NUL, which the server would read
+/// as the string's end ([`ConnectConfigError::Nul`]).
 pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
     check_standard_security(config)?;
     if let Some(id) = config.correlation_id {
@@ -392,6 +409,9 @@ pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
     }
     check_color_depths(&config.core)?;
     for channel in &config.channels {
+        if channel.name_holds_nul() {
+            return Err(ConnectConfigError::Nul { field: "channels" });
+        }
         let options = channel.options & !HONOURED_CHANNEL_OPTIONS;
         if options != 0 {
             return Err(ConnectConfigError::ChannelOptions {
@@ -404,6 +424,12 @@ pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
         .capabilities
         .iter()
         .try_for_each(check_capability_set)?;
+    let security_header = if config.standard_security.is_some() {
+        SLOW_PATH_HEADER_LEN
+    } else {
+        0
+    };
+    check_confirm_active(&config.capabilities, security_header)?;
     check_persistent_bitmaps(&config.capabilities, &config.persistent_bitmaps)?;
     let promised = config.capabilities.iter().any(|set| {
         matches!(set, CapabilitySet::BitmapCacheRev2(c)
@@ -443,7 +469,34 @@ fn check_lengths(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
         })
     };
     let info = &config.client_info;
-    for (field, value, maximum) in [
+    let fixed_width = [
+        (
+            "core.client_name",
+            &config.core.client_name,
+            MAX_CLIENT_NAME_UNITS,
+        ),
+        (
+            "core.ime_file_name",
+            &config.core.ime_file_name,
+            gcc::MAX_CORE_STRING_UNITS,
+        ),
+        (
+            "core.dig_product_id",
+            &config.core.dig_product_id,
+            gcc::MAX_CORE_STRING_UNITS,
+        ),
+        (
+            "client_info.timezone.standard_name",
+            &info.timezone.standard_name,
+            client_info::MAX_TIME_ZONE_NAME_UNITS,
+        ),
+        (
+            "client_info.timezone.daylight_name",
+            &info.timezone.daylight_name,
+            client_info::MAX_TIME_ZONE_NAME_UNITS,
+        ),
+    ];
+    let variable = [
         (
             "client_info.domain",
             &info.domain,
@@ -474,35 +527,16 @@ fn check_lengths(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
             &info.client_dir,
             MAX_CLIENT_INFO_STRING_UNITS,
         ),
-        (
-            "core.client_name",
-            &config.core.client_name,
-            MAX_CLIENT_NAME_UNITS,
-        ),
-        (
-            "core.ime_file_name",
-            &config.core.ime_file_name,
-            gcc::MAX_CORE_STRING_UNITS,
-        ),
-        (
-            "core.dig_product_id",
-            &config.core.dig_product_id,
-            gcc::MAX_CORE_STRING_UNITS,
-        ),
-        (
-            "client_info.timezone.standard_name",
-            &info.timezone.standard_name,
-            client_info::MAX_TIME_ZONE_NAME_UNITS,
-        ),
-        (
-            "client_info.timezone.daylight_name",
-            &info.timezone.daylight_name,
-            client_info::MAX_TIME_ZONE_NAME_UNITS,
-        ),
-    ] {
+    ];
+    for (field, value, maximum) in variable.into_iter().chain(fixed_width) {
         let length = value.encode_utf16().count();
         if length > maximum {
             return too_long(field, length, maximum, "UTF-16 code units");
+        }
+    }
+    for (field, value, _) in variable.into_iter().chain(fixed_width) {
+        if value.contains('\0') {
+            return Err(ConnectConfigError::Nul { field });
         }
     }
     if config.channels.len() > gcc::MAX_STATIC_CHANNELS {
@@ -513,32 +547,58 @@ fn check_lengths(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
             "static channels",
         );
     }
-    for set in &config.capabilities {
-        if let CapabilitySet::BitmapCodecs(c) = set
-            && c.codecs.len() > capability::MAX_BITMAP_CODECS
-        {
-            return too_long(
-                "capabilities",
-                c.codecs.len(),
-                capability::MAX_BITMAP_CODECS,
-                "codecs in a Bitmap Codecs set",
-            );
-        }
-    }
-    let security_header = if config.standard_security.is_some() {
-        SLOW_PATH_HEADER_LEN
-    } else {
-        0
-    };
-    check_confirm_active(&config.capabilities, security_header)
+    Ok(())
 }
 
 pub(crate) fn check_confirm_active(
     capabilities: &[CapabilitySet],
     security_header: usize,
 ) -> Result<(), ConnectConfigError> {
-    let confirm_active = crate::connect::confirm_active_pdu(0, 0, 0, capabilities, (0, 0));
-    let length = security_header + confirm_active.len();
+    for set in capabilities {
+        let past = match set {
+            CapabilitySet::BitmapCodecs(c) => (c.codecs.len() > capability::MAX_BITMAP_CODECS)
+                .then_some((
+                    c.codecs.len(),
+                    capability::MAX_BITMAP_CODECS,
+                    "codecs in a Bitmap Codecs set",
+                )),
+            CapabilitySet::BitmapCacheRev2(c)
+                if c.cells.len() > capability::BITMAP_CACHE_REV2_MAX_CELLS =>
+            {
+                Some((
+                    c.cells.len(),
+                    capability::BITMAP_CACHE_REV2_MAX_CELLS,
+                    "caches in a revision 2 Bitmap Cache set",
+                ))
+            }
+            CapabilitySet::BitmapCacheRev2(c) => c
+                .cells
+                .iter()
+                .find(|cell| cell.entries > capability::BITMAP_CACHE_REV2_FIELD_MAX_ENTRIES)
+                .map(|cell| {
+                    (
+                        cell.entries as usize,
+                        capability::BITMAP_CACHE_REV2_FIELD_MAX_ENTRIES as usize,
+                        "entries in a revision 2 bitmap cache",
+                    )
+                }),
+            _ => None,
+        };
+        if let Some((length, maximum, unit)) = past {
+            return Err(ConnectConfigError::TooLong {
+                field: "capabilities",
+                length,
+                maximum,
+                unit,
+            });
+        }
+    }
+    let length = security_header
+        + crate::connect::confirm_active_pdu_len(capabilities).expect(
+            "the sets CapabilitySet::encode refuses for more than their length, Bitmap Codecs \
+             past MAX_BITMAP_CODECS and revision 2 Bitmap Cache past its caches or entries, are \
+             refused above",
+        );
     let maximum = usize::from(per::MAX_LENGTH);
     if length > maximum {
         return Err(ConnectConfigError::TooLong {
@@ -678,18 +738,7 @@ fn check_capability_set(set: &CapabilitySet) -> Result<(), ConnectConfigError> {
                 "CacheFlags outside the waiting list: no Persistent Key List PDU is sent",
             )
         }
-        CapabilitySet::BitmapCacheRev2(c)
-            if c.cells.len() > capability::BITMAP_CACHE_REV2_MAX_CELLS
-                || c.cells
-                    .iter()
-                    .zip(capability::BITMAP_CACHE_REV2_MAX_ENTRIES)
-                    .any(|(cell, max)| cell.entries > max) =>
-        {
-            refuse(
-                capability::CAPSET_BITMAP_CACHE_REV2,
-                "more than five caches, or more entries than 2.2.7.1.4.2 allows",
-            )
-        }
+        CapabilitySet::BitmapCacheRev2(c) => check_bitmap_cache_rev2_set(c),
         CapabilitySet::BitmapCache(c) if c.caches.iter().any(|&(entries, _)| entries != 0) => {
             refuse(
                 capability::CAPSET_BITMAP_CACHE,
@@ -750,6 +799,36 @@ fn check_capability_set(set: &CapabilitySet) -> Result<(), ConnectConfigError> {
         }
         _ => Ok(()),
     }
+}
+
+/// Refuse the first revision 2 Bitmap Cache set in `capabilities` past five caches, or with a
+/// cache past the entries [`capability::BITMAP_CACHE_REV2_MAX_ENTRIES`] gives its cache ID
+/// (2.2.7.1.4.2).
+pub(crate) fn check_bitmap_cache_rev2_entries(
+    capabilities: &[CapabilitySet],
+) -> Result<(), ConnectConfigError> {
+    capabilities.iter().try_for_each(|set| match set {
+        CapabilitySet::BitmapCacheRev2(c) => check_bitmap_cache_rev2_set(c),
+        _ => Ok(()),
+    })
+}
+
+fn check_bitmap_cache_rev2_set(
+    set: &capability::BitmapCacheRev2CapabilitySet,
+) -> Result<(), ConnectConfigError> {
+    if set.cells.len() > capability::BITMAP_CACHE_REV2_MAX_CELLS
+        || set
+            .cells
+            .iter()
+            .zip(capability::BITMAP_CACHE_REV2_MAX_ENTRIES)
+            .any(|(cell, max)| cell.entries > max)
+    {
+        return refuse(
+            capability::CAPSET_BITMAP_CACHE_REV2,
+            "more than five caches, or more entries than 2.2.7.1.4.2 allows",
+        );
+    }
+    Ok(())
 }
 
 /// Refuse a Bitmap Codecs entry the session cannot decode: only NSCodec, at the codec ID
@@ -892,6 +971,45 @@ mod tests {
     }
 
     #[test]
+    fn a_null_terminated_string_holding_u0000_is_refused() {
+        type Field = fn(&mut ConnectConfig) -> &mut String;
+        let fields: [(&str, Field); 11] = [
+            ("client_info.domain", |c| &mut c.client_info.domain),
+            ("client_info.username", |c| &mut c.client_info.username),
+            ("client_info.alternate_shell", |c| {
+                &mut c.client_info.alternate_shell
+            }),
+            ("client_info.work_dir", |c| &mut c.client_info.work_dir),
+            ("client_info.client_address", |c| {
+                &mut c.client_info.client_address
+            }),
+            ("client_info.client_dir", |c| &mut c.client_info.client_dir),
+            ("core.client_name", |c| &mut c.core.client_name),
+            ("core.ime_file_name", |c| &mut c.core.ime_file_name),
+            ("core.dig_product_id", |c| &mut c.core.dig_product_id),
+            ("client_info.timezone.standard_name", |c| {
+                &mut c.client_info.timezone.standard_name
+            }),
+            ("client_info.timezone.daylight_name", |c| {
+                &mut c.client_info.timezone.daylight_name
+            }),
+        ];
+        for (name, field) in fields {
+            let mut config = config();
+            *field(&mut config) = "a.b".to_string();
+            assert_eq!(check(&config), Ok(()), "{name}");
+            for string in ["a\0b", "\0", "ab\0"] {
+                *field(&mut config) = string.to_string();
+                assert_eq!(
+                    check(&config),
+                    Err(ConnectConfigError::Nul { field: name }),
+                    "{name} {string:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn more_than_255_bitmap_codecs_are_refused() {
         let codecs = |n: usize| {
             CapabilitySet::BitmapCodecs(BitmapCodecsCapabilitySet {
@@ -918,11 +1036,29 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_name_with_a_byte_after_a_nul_is_refused() {
+        let mut config = config();
+        config.channels = vec![gcc::ChannelDef {
+            name: *b"a\0b\0\0\0\0\0",
+            options: gcc::CHANNEL_OPTION_INITIALIZED,
+        }];
+        assert_eq!(
+            check(&config),
+            Err(ConnectConfigError::Nul { field: "channels" })
+        );
+        config.channels = vec![gcc::ChannelDef {
+            name: *b"ab\0\0\0\0\0\0",
+            options: gcc::CHANNEL_OPTION_INITIALIZED,
+        }];
+        assert_eq!(check(&config), Ok(()));
+    }
+
+    #[test]
     fn more_than_31_static_channels_are_refused() {
         let channels = |n: usize| {
             (0..n)
                 .map(|i| gcc::ChannelDef::new(&format!("ch{i}"), gcc::CHANNEL_OPTION_INITIALIZED))
-                .collect::<Option<Vec<_>>>()
+                .collect::<Result<Vec<_>, _>>()
                 .unwrap()
         };
         let mut config = config();
@@ -956,6 +1092,10 @@ mod tests {
         assert_eq!(check(&tls), Ok(()));
         tls.capabilities = sized(0x8000);
         assert_eq!(check(&tls), refused(0x8000));
+        tls.capabilities = sized(0x1_0000);
+        assert_eq!(check(&tls), refused(0x1_0000));
+        tls.capabilities = sized(0x1_0020);
+        assert_eq!(check(&tls), refused(0x1_0020));
 
         let mut standard = config();
         standard.requested = justrdp_pdu::nego::SecurityProtocol::from_bits(0);

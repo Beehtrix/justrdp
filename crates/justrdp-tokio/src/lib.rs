@@ -2084,7 +2084,7 @@ mod tests {
     fn confirm_frame(nego: [u8; 8]) -> Vec<u8> {
         let mut cc = vec![0x0E, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00];
         cc.extend_from_slice(&nego);
-        justrdp_pdu::tpkt::encode(&cc)
+        justrdp_pdu::tpkt::encode(&cc).unwrap()
     }
 
     fn server_config(cert: CertificateDer<'static>, key_pkcs8: Vec<u8>) -> rustls::ServerConfig {
@@ -3465,7 +3465,7 @@ mod tests {
         let mut gcc = Vec::new();
         per::write_choice(&mut gcc, 0);
         per::write_object_id(&mut gcc, [0, 0, 20, 124, 0, 1]);
-        per::write_length(&mut gcc, (blocks.len() + 14) as u16);
+        per::write_length(&mut gcc, "connectPDU", blocks.len() + 14).unwrap();
         per::write_choice(&mut gcc, 0x14);
         per::write_u16(&mut gcc, 1002, 1001, "nodeID").unwrap();
         per::write_u32(&mut gcc, 1);
@@ -3473,7 +3473,7 @@ mod tests {
         gcc.push(1);
         per::write_choice(&mut gcc, 0xC0);
         per::write_octet_string(&mut gcc, b"McDn", 4).unwrap();
-        per::write_length(&mut gcc, blocks.len() as u16);
+        per::write_length(&mut gcc, "userData", blocks.len()).unwrap();
         gcc.extend_from_slice(&blocks);
 
         let mut parameters = Vec::new();
@@ -3485,7 +3485,7 @@ mod tests {
         ber::write_integer(&mut fields, 0);
         ber::write_sequence_tag(&mut fields, parameters.len() as u16);
         fields.extend_from_slice(&parameters);
-        ber::write_octet_string(&mut fields, &gcc);
+        ber::write_octet_string(&mut fields, &gcc).unwrap();
         let mut response = Vec::new();
         ber::write_application_tag(&mut response, 102, fields.len() as u16);
         response.extend_from_slice(&fields);
@@ -3498,7 +3498,7 @@ mod tests {
         mut protect: impl FnMut(u16, &[u8]) -> Vec<u8>,
     ) -> Vec<u8> {
         use justrdp_pdu::{capability, finalization, license, mcs, per, share, tpkt, x224};
-        let frame = |mcs_pdu: &[u8]| tpkt::encode(&x224::encode_data(mcs_pdu));
+        let frame = |mcs_pdu: &[u8]| tpkt::encode(&x224::encode_data(mcs_pdu)).unwrap();
         let user = 1007;
         let mut script = frame(&session_active_connect_response(config, security));
 
@@ -3547,7 +3547,7 @@ mod tests {
         ];
         let mut caps = Vec::new();
         for set in &sets {
-            set.encode(&mut caps);
+            set.encode(&mut caps).unwrap();
         }
         let mut demand = 4u16.to_le_bytes().to_vec();
         demand.extend_from_slice(&((caps.len() + 4) as u16).to_le_bytes());
@@ -3564,6 +3564,7 @@ mod tests {
                 pdu_type2,
                 body,
             )
+            .unwrap()
         };
         let granted = finalization::Control {
             action: finalization::CTRLACTION_GRANTED_CONTROL,
@@ -3579,7 +3580,8 @@ mod tests {
                     1002,
                     SESSION_ACTIVE_SHARE_ID,
                     &demand,
-                ),
+                )
+                .unwrap(),
             ),
             (
                 0,
@@ -4425,7 +4427,7 @@ mod tests {
             let failure = open_gateway(
                 addr,
                 justrdp::gateway::GatewayConfig {
-                    paa_cookie: justrdp::gateway::PaaCookie::from_token("paa-cookie-666"),
+                    paa_cookie: justrdp::gateway::PaaCookie::from_token("paa-cookie-666").unwrap(),
                     ..gateway_config(addr)
                 },
                 |_| {},
@@ -4455,7 +4457,7 @@ mod tests {
 
     fn gateway_config(target: SocketAddr) -> justrdp::gateway::GatewayConfig {
         justrdp::gateway::GatewayConfig {
-            paa_cookie: justrdp::gateway::PaaCookie::from_token("tok"),
+            paa_cookie: justrdp::gateway::PaaCookie::from_token("tok").unwrap(),
             target_host: target.ip().to_string(),
             target_port: target.port(),
             client_name: "pc".to_string(),
@@ -4722,7 +4724,8 @@ mod tests {
         let tunnel = open_gateway(
             gateway,
             justrdp::gateway::GatewayConfig {
-                paa_cookie: justrdp::gateway::PaaCookie::from_token(&cookie),
+                paa_cookie: justrdp::gateway::PaaCookie::from_token(&cookie)
+                    .expect("JUSTRDP_TEST_GATEWAY_COOKIE holds no U+0000"),
                 target_host: target.host.clone(),
                 target_port: target.port,
                 client_name: "justrdp".to_string(),
@@ -7210,10 +7213,14 @@ mod tests {
                         let copied = next_text(&mut texts).await?;
 
                         // Host to server: offer text, paste it over the selection, copy it back.
-                        let list = clipboard.lock().unwrap().announce(vec![Format {
-                            id: CF_UNICODETEXT,
-                            name: String::new(),
-                        }]);
+                        let list = clipboard
+                            .lock()
+                            .unwrap()
+                            .announce(vec![Format {
+                                id: CF_UNICODETEXT,
+                                name: String::new(),
+                            }])
+                            .expect("a standard format has no name");
                         commands_tx
                             .send(SessionCommand::ChannelData {
                                 channel,
@@ -7688,7 +7695,8 @@ mod tests {
                         let list = clipboard.lock().unwrap().announce(vec![Format {
                             id: CF_DIB,
                             name: String::new(),
-                        }]);
+                        }])
+                            .expect("a standard format has no name");
                         commands_tx
                             .send(SessionCommand::ChannelData {
                                 channel,
@@ -8033,10 +8041,14 @@ mod tests {
                         let from_server = next_text(&mut seen).await?;
 
                         // Host to server, and back.
-                        let list = clipboard.lock().unwrap().announce(vec![Format {
-                            id: CF_UNICODETEXT,
-                            name: String::new(),
-                        }]);
+                        let list = clipboard
+                            .lock()
+                            .unwrap()
+                            .announce(vec![Format {
+                                id: CF_UNICODETEXT,
+                                name: String::new(),
+                            }])
+                            .expect("a standard format has no name");
                         commands_tx
                             .send(SessionCommand::ChannelData {
                                 channel,
@@ -9105,10 +9117,14 @@ mod tests {
 
                         // The server's own lock cycle still turns: a later host copy unlocks the
                         // host's files.
-                        let text = clipboard.lock().unwrap().announce(vec![Format {
-                            id: CF_UNICODETEXT,
-                            name: String::new(),
-                        }]);
+                        let text = clipboard
+                            .lock()
+                            .unwrap()
+                            .announce(vec![Format {
+                                id: CF_UNICODETEXT,
+                                name: String::new(),
+                            }])
+                            .expect("a standard format has no name");
                         send(text.message.ok_or("the handshake is done")?).await?;
                         let released = loop {
                             match next(
@@ -14894,7 +14910,8 @@ mod tests {
                 justrdp_pdu::fastpath::FP_UPDATE_NEW_POINTER,
                 justrdp_pdu::fastpath::FP_FRAGMENT_SINGLE,
                 &body,
-            )]);
+            )])
+            .unwrap();
             tls.write_all(&pdu).await.unwrap();
             // Orderly TLS close (close_notify) → run_session returns Ok after draining.
             let _ = tls.shutdown().await;
@@ -15022,7 +15039,8 @@ mod tests {
             justrdp_pdu::share::STREAM_MED,
             justrdp_pdu::share::PDU_TYPE2_SET_ERROR_INFO,
             &0x0000_000Cu32.to_le_bytes(),
-        );
+        )
+        .unwrap();
         let target = mock_session_server(vec![server_io_frame(1003, &error_info)]).await;
         let tunnel = open_gateway(
             relay_gateway().await,
@@ -15154,7 +15172,8 @@ mod tests {
             justrdp_pdu::share::STREAM_MED,
             justrdp_pdu::share::PDU_TYPE2_SET_ERROR_INFO,
             &0x0000_000Cu32.to_le_bytes(),
-        );
+        )
+        .unwrap();
         let mut packets = justrdp_pdu::tsgu::Packet::Data(&server_io_frame(1003, &error_info))
             .encode()
             .unwrap();
@@ -15200,7 +15219,8 @@ mod tests {
             justrdp_pdu::share::STREAM_MED,
             justrdp_pdu::share::PDU_TYPE2_SET_ERROR_INFO,
             &0x0000_000Cu32.to_le_bytes(),
-        );
+        )
+        .unwrap();
         let mut packets = justrdp_pdu::tsgu::Packet::Data(&server_io_frame(1003, &error_info))
             .encode()
             .unwrap();
@@ -15247,7 +15267,7 @@ mod tests {
             frame.extend_from_slice(&body);
         }
         let mut data = vec![0x30, 8];
-        data.extend_from_slice(&egfx::wrap_uncompressed(&frame));
+        data.extend_from_slice(&egfx::wrap_uncompressed(&frame).unwrap());
         let mut script = drdynvc_capabilities_request();
         for pdu in [create, data] {
             for chunk in justrdp_pdu::svc::encode_chunks(&pdu) {
@@ -15461,7 +15481,7 @@ mod tests {
         body.push(0x70); // dataPriority + segmentation
         body.push(payload.len() as u8);
         body.extend_from_slice(payload);
-        justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(&body))
+        justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(&body)).unwrap()
     }
 
     /// A loopback session server: it writes each frame after waiting its delay, then holds the
@@ -15512,6 +15532,7 @@ mod tests {
             fastpath::FP_FRAGMENT_SINGLE,
             &body,
         )])
+        .unwrap()
     }
 
     /// A Frame Marker of `action`.
@@ -15660,6 +15681,7 @@ mod tests {
             );
             sections
         ])
+        .unwrap()
     }
 
     /// Issue #496: a burst past one call's budget still reaches the frame sink whole: the
@@ -17239,7 +17261,8 @@ mod tests {
             justrdp_pdu::share::STREAM_MED,
             justrdp_pdu::share::PDU_TYPE2_SET_ERROR_INFO,
             &0x0000_000Cu32.to_le_bytes(),
-        );
+        )
+        .unwrap();
         let addr = mock_session_server(vec![server_io_frame(1003, &error_info)]).await;
 
         let reason = session_terminal_value(addr).await.unwrap();
@@ -17262,7 +17285,8 @@ mod tests {
             &justrdp_pdu::mcs::encode_disconnect_provider_ultimatum(
                 justrdp_pdu::mcs::RN_PROVIDER_INITIATED,
             ),
-        ));
+        ))
+        .unwrap();
         let addr = mock_session_server(vec![dpum]).await;
 
         let reason = session_terminal_value(addr).await.unwrap();

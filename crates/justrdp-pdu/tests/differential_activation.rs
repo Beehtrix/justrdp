@@ -49,7 +49,8 @@ fn our_new_license_request_decodes_identically_in_ironrdp() {
         &encrypted_premaster,
         "diff-user",
         "diff-host",
-    );
+    )
+    .unwrap();
 
     let theirs: iron_license::LicensePdu =
         ironrdp_decode(&ours).expect("ironrdp decodes our New License Request");
@@ -186,7 +187,8 @@ fn our_platform_challenge_response_decodes_identically_in_ironrdp() {
     let encrypted_hwid = vec![0x42; 20];
     let mac = [0x77u8; 16];
     let ours =
-        license::encode_platform_challenge_response(&encrypted_response, &encrypted_hwid, &mac);
+        license::encode_platform_challenge_response(&encrypted_response, &encrypted_hwid, &mac)
+            .unwrap();
 
     let theirs: iron_license::LicensePdu =
         ironrdp_decode(&ours).expect("ironrdp decodes our Platform Challenge Response");
@@ -344,8 +346,9 @@ fn our_confirm_active_with_default_capabilities_decodes_in_ironrdp() {
         share::PDU_TYPE_CONFIRM_ACTIVE,
         1007,
         0x0001_03EA,
-        &capability::encode_confirm_active(1002, b"justrdp\0", &caps),
-    );
+        &capability::encode_confirm_active(1002, b"justrdp\0", &caps).unwrap(),
+    )
+    .unwrap();
 
     let theirs: iron_headers::ShareControlHeader =
         ironrdp_decode(&frame).expect("ironrdp decodes our Confirm Active");
@@ -423,7 +426,8 @@ fn our_finalization_batch_decodes_identically_in_ironrdp() {
                 share::STREAM_MED,
                 share::PDU_TYPE2_SYNCHRONIZE,
                 &finalization::Synchronize { target_user: 1002 }.encode(),
-            ),
+            )
+            .unwrap(),
             |pdu| {
                 let iron_headers::ShareDataPdu::Synchronize(sync) = pdu else {
                     panic!("expected Synchronize, got {pdu:?}");
@@ -438,7 +442,8 @@ fn our_finalization_batch_decodes_identically_in_ironrdp() {
                 share::STREAM_MED,
                 share::PDU_TYPE2_CONTROL,
                 &finalization::Control::new(finalization::CTRLACTION_COOPERATE).encode(),
-            ),
+            )
+            .unwrap(),
             |pdu| {
                 let iron_headers::ShareDataPdu::Control(control) = pdu else {
                     panic!("expected Control, got {pdu:?}");
@@ -456,7 +461,8 @@ fn our_finalization_batch_decodes_identically_in_ironrdp() {
                 share::STREAM_MED,
                 share::PDU_TYPE2_CONTROL,
                 &finalization::Control::new(finalization::CTRLACTION_REQUEST_CONTROL).encode(),
-            ),
+            )
+            .unwrap(),
             |pdu| {
                 let iron_headers::ShareDataPdu::Control(control) = pdu else {
                     panic!("expected Control, got {pdu:?}");
@@ -474,7 +480,8 @@ fn our_finalization_batch_decodes_identically_in_ironrdp() {
                 share::STREAM_MED,
                 share::PDU_TYPE2_FONT_LIST,
                 &finalization::encode_font_list(),
-            ),
+            )
+            .unwrap(),
             |pdu| {
                 let iron_headers::ShareDataPdu::FontList(fonts) = pdu else {
                     panic!("expected FontList, got {pdu:?}");

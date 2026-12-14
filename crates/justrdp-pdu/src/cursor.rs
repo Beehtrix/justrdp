@@ -3,10 +3,11 @@
 //! panicking, so partial frames surface as the sans-IO "wait for more bytes" signal. Little-endian
 //! is the default (RDP's wire default); big-endian variants carry the `_be` suffix.
 //!
-//! Read-side only for now; `WriteCursor` and the object-safe `Encode`/`Decode` traits
-//! arrive when an encoding path needs them.
+//! Read-side only for now, apart from the fixed-width UTF-16 writer beside its reader;
+//! `WriteCursor` and the object-safe `Encode`/`Decode` traits arrive when an encoding path
+//! needs them.
 
-use crate::error::DecodeError;
+use crate::error::{DecodeError, EncodeError};
 
 /// A cursor reading forward through `buf`, tagging underflow errors with `context`.
 #[derive(Debug, Clone)]
@@ -123,6 +124,86 @@ pub(crate) fn utf16_string(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units[..end])
 }
 
+pub(crate) fn read_utf16_fixed(
+    cur: &mut ReadCursor<'_>,
+    total: usize,
+) -> Result<String, DecodeError> {
+    Ok(utf16_string(cur.read_slice(total)?))
+}
+
+pub(crate) fn put_utf16_fixed(
+    out: &mut Vec<u8>,
+    field: &'static str,
+    s: &str,
+    total: usize,
+) -> Result<(), EncodeError> {
+    let max = total / 2 - 1;
+    let len = s.encode_utf16().count();
+    if len > max {
+        return Err(EncodeError::TooLong { field, len, max });
+    }
+    let written = put_utf16_nul(out, field, s)?;
+    out.extend(std::iter::repeat_n(0u8, total - written - 2));
+    Ok(())
+}
+
+pub(crate) fn put_utf16_nul(
+    out: &mut Vec<u8>,
+    field: &'static str,
+    s: &str,
+) -> Result<usize, EncodeError> {
+    refuse_nul(field, s)?;
+    let start = out.len();
+    for unit in s.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    let len = out.len() - start;
+    out.extend_from_slice(&[0, 0]);
+    Ok(len)
+}
+
+pub(crate) fn put_ansi_fixed(
+    out: &mut Vec<u8>,
+    field: &'static str,
+    s: &str,
+    total: usize,
+) -> Result<(), EncodeError> {
+    let max = total - 1;
+    if s.len() > max {
+        return Err(EncodeError::TooLong {
+            field,
+            len: s.len(),
+            max,
+        });
+    }
+    let written = put_ansi_nul(out, field, s)?;
+    out.extend(std::iter::repeat_n(0u8, total - written - 1));
+    Ok(())
+}
+
+pub(crate) fn put_ansi_nul(
+    out: &mut Vec<u8>,
+    field: &'static str,
+    s: &str,
+) -> Result<usize, EncodeError> {
+    refuse_nul(field, s)?;
+    out.extend_from_slice(s.as_bytes());
+    out.push(0);
+    Ok(s.len())
+}
+
+pub(crate) const HOLDS_NUL: &str = "holds U+0000, which the decoder reads as the string's end";
+
+pub(crate) fn refuse_nul(field: &'static str, s: &str) -> Result<(), EncodeError> {
+    if s.contains('\0') {
+        return Err(EncodeError::InvalidField {
+            field,
+            reason: HOLDS_NUL,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +285,101 @@ mod tests {
                 got: 0,
             }
         );
+    }
+
+    #[test]
+    fn a_fixed_width_string_holding_u0000_is_refused() {
+        let mut out = Vec::new();
+        put_utf16_fixed(&mut out, "f", "a.b", 8).unwrap();
+        assert_eq!(out.len(), 8);
+        let mut cur = ReadCursor::new(&out, "t");
+        assert_eq!(read_utf16_fixed(&mut cur, 8).unwrap(), "a.b");
+
+        for s in ["a\0b", "\0", "ab\0"] {
+            let mut out = Vec::new();
+            assert_eq!(
+                put_utf16_fixed(&mut out, "f", s, 8),
+                Err(EncodeError::InvalidField {
+                    field: "f",
+                    reason: "holds U+0000, which the decoder reads as the string's end",
+                }),
+                "{s:?}"
+            );
+            assert!(out.is_empty(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn a_nul_terminated_string_holding_u0000_is_refused_and_writes_nothing() {
+        let mut out = vec![0xEE];
+        assert_eq!(put_utf16_nul(&mut out, "f", "a.b"), Ok(6));
+        assert_eq!(out, [0xEE, b'a', 0, b'.', 0, b'b', 0, 0, 0]);
+        assert_eq!(utf16_string(&out[1..]), "a.b");
+
+        for s in ["a\0b", "\0", "ab\0"] {
+            let mut out = vec![0xEE];
+            assert_eq!(
+                put_utf16_nul(&mut out, "f", s),
+                Err(EncodeError::InvalidField {
+                    field: "f",
+                    reason: "holds U+0000, which the decoder reads as the string's end",
+                }),
+                "{s:?}"
+            );
+            assert_eq!(out, [0xEE], "{s:?}");
+        }
+    }
+
+    #[test]
+    fn a_fixed_width_ansi_string_past_its_field_or_holding_u0000_is_refused_and_writes_nothing() {
+        let mut out = vec![0xEE];
+        put_ansi_fixed(&mut out, "f", "a.b", 5).unwrap();
+        assert_eq!(out, [0xEE, b'a', b'.', b'b', 0, 0]);
+        let mut out = Vec::new();
+        put_ansi_fixed(&mut out, "f", "abcd", 5).unwrap();
+        assert_eq!(out, *b"abcd\0");
+
+        let mut out = vec![0xEE];
+        assert_eq!(
+            put_ansi_fixed(&mut out, "f", "abcde", 5),
+            Err(EncodeError::TooLong {
+                field: "f",
+                len: 5,
+                max: 4,
+            })
+        );
+        assert_eq!(out, [0xEE]);
+        for s in ["a\0b", "\0", "ab\0"] {
+            let mut out = vec![0xEE];
+            assert_eq!(
+                put_ansi_fixed(&mut out, "f", s, 5),
+                Err(EncodeError::InvalidField {
+                    field: "f",
+                    reason: "holds U+0000, which the decoder reads as the string's end",
+                }),
+                "{s:?}"
+            );
+            assert_eq!(out, [0xEE], "{s:?}");
+        }
+    }
+
+    #[test]
+    fn an_ansi_nul_terminated_string_holding_u0000_is_refused_and_writes_nothing() {
+        let mut out = vec![0xEE];
+        assert_eq!(put_ansi_nul(&mut out, "f", "a.b"), Ok(3));
+        assert_eq!(out, [0xEE, b'a', b'.', b'b', 0]);
+
+        for s in ["a\0b", "\0", "ab\0"] {
+            let mut out = vec![0xEE];
+            assert_eq!(
+                put_ansi_nul(&mut out, "f", s),
+                Err(EncodeError::InvalidField {
+                    field: "f",
+                    reason: "holds U+0000, which the decoder reads as the string's end",
+                }),
+                "{s:?}"
+            );
+            assert_eq!(out, [0xEE], "{s:?}");
+        }
     }
 }

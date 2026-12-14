@@ -198,6 +198,16 @@ pub struct Announcement {
     pub released: Option<u32>,
 }
 
+/// Why [`Clipboard::announce`] announced nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnounceError {
+    /// Format `index` has a name holding U+0000, which the server reads as the name's end.
+    BadFormatName {
+        /// The format's position in the list.
+        index: usize,
+    },
+}
+
 /// Why [`Clipboard::announce_files`] announced nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileAnnounceError {
@@ -216,6 +226,15 @@ pub enum FileAnnounceError {
         /// The file's position in the list.
         index: usize,
     },
+    /// Format `index` has a name holding U+0000, which the server reads as the name's end.
+    BadFormatName {
+        /// The format's position in `formats`.
+        index: usize,
+    },
+}
+
+fn bad_format_name(formats: &[Format]) -> Option<usize> {
+    formats.iter().position(|f| f.name.contains('\0'))
 }
 
 /// A Format Data Response this side owes the server, in the order the requests came.
@@ -299,21 +318,29 @@ impl Clipboard {
     /// Announce the formats now on the host's clipboard. Before the server's Monitor Ready they
     /// are kept for the initial Format List and no message is returned; after it, the Format
     /// List to send is.
-    pub fn announce(&mut self, formats: Vec<Format>) -> Announcement {
+    ///
+    /// Refused with [`AnnounceError::BadFormatName`] when a name holds U+0000; nothing changes
+    /// and nothing is sent then.
+    pub fn announce(&mut self, formats: Vec<Format>) -> Result<Announcement, AnnounceError> {
+        if let Some(index) = bad_format_name(&formats) {
+            return Err(AnnounceError::BadFormatName { index });
+        }
         let released = self.replace_current_files(None);
         self.local_file_list_format = None;
         self.local_formats = formats;
         self.local_list_refused = false;
-        Announcement {
+        Ok(Announcement {
             message: self.ready.then(|| self.local_format_list()),
             list_id: None,
             released,
-        }
+        })
     }
 
     /// Announce files on the host's clipboard, with `formats` beside them. The helper adds
     /// `FileGroupDescriptorW` to the Format List and answers the server's request for it; the
     /// host serves the files' contents through [`ClipboardOutput::FileContentsRequested`].
+    ///
+    /// Refused as [`FileAnnounceError`] says; nothing changes and nothing is sent then.
     pub fn announce_files(
         &mut self,
         files: Vec<FileDescriptor>,
@@ -336,6 +363,9 @@ impl Clipboard {
         {
             return Err(FileAnnounceError::TooLarge { index });
         }
+        if let Some(index) = bad_format_name(&formats) {
+            return Err(FileAnnounceError::BadFormatName { index });
+        }
         let mut format_id = LOCAL_FILE_LIST_FORMAT;
         while formats.iter().any(|f| f.id == format_id) {
             format_id += 1;
@@ -351,7 +381,9 @@ impl Clipboard {
         self.announced.push(AnnouncedList {
             id: list_id,
             count: files.len(),
-            encoded: pdu::encode_file_list(&files).into(),
+            encoded: pdu::encode_file_list(&files)
+                .expect("each name past FILE_NAME_MAX_UNITS or holding U+0000 is refused above")
+                .into(),
         });
         let released = self.replace_current_files(Some(list_id));
         self.local_file_list_format = Some(format_id);
@@ -749,6 +781,10 @@ impl Clipboard {
             &self.local_formats,
             self.general_flags & CB_USE_LONG_FORMAT_NAMES != 0,
         )
+        .expect(
+            "announce and announce_files refuse a format name holding U+0000, and \
+             FileGroupDescriptorW holds none",
+        )
     }
 
     /// Process one whole message received on the clipboard channel.
@@ -1010,7 +1046,7 @@ mod tests {
             sent(&outputs),
             vec![
                 caps_with(0).as_slice(),
-                encode_format_list(&[], false).as_slice()
+                encode_format_list(&[], false).unwrap().as_slice()
             ]
         );
         assert_eq!(clipboard.general_flags(), 0);
@@ -1046,7 +1082,7 @@ mod tests {
         };
         let formats = vec![unicode_text(), html];
         let outputs = clipboard
-            .process(&encode_format_list(&formats, true))
+            .process(&encode_format_list(&formats, true).unwrap())
             .unwrap();
         assert_eq!(
             outputs,
@@ -1064,7 +1100,7 @@ mod tests {
         clipboard.process(&caps_with(0)).unwrap();
         clipboard.process(&VM_MONITOR_READY).unwrap();
         let outputs = clipboard
-            .process(&encode_format_list(&[unicode_text()], false))
+            .process(&encode_format_list(&[unicode_text()], false).unwrap())
             .unwrap();
         assert_eq!(
             outputs[1],
@@ -1103,7 +1139,7 @@ mod tests {
 
     fn server_copied(clipboard: &mut Clipboard, formats: &[Format]) {
         clipboard
-            .process(&encode_format_list(formats, true))
+            .process(&encode_format_list(formats, true).unwrap())
             .unwrap();
     }
 
@@ -1115,12 +1151,15 @@ mod tests {
     #[test]
     fn formats_announced_early_are_the_initial_list() {
         let mut clipboard = Clipboard::new();
-        assert_eq!(clipboard.announce(vec![unicode_text()]).message, None);
+        assert_eq!(
+            clipboard.announce(vec![unicode_text()]).unwrap().message,
+            None
+        );
         clipboard.process(&VM_SERVER_CAPS).unwrap();
         let outputs = clipboard.process(&VM_MONITOR_READY).unwrap();
         assert_eq!(
             sent(&outputs)[1],
-            encode_format_list(&[unicode_text()], true)
+            encode_format_list(&[unicode_text()], true).unwrap()
         );
     }
 
@@ -1128,8 +1167,8 @@ mod tests {
     fn formats_announced_later_are_sent_at_once() {
         let mut clipboard = ready();
         assert_eq!(
-            clipboard.announce(vec![unicode_text()]).message,
-            Some(encode_format_list(&[unicode_text()], true))
+            clipboard.announce(vec![unicode_text()]).unwrap().message,
+            Some(encode_format_list(&[unicode_text()], true).unwrap())
         );
     }
 
@@ -1220,7 +1259,7 @@ mod tests {
     #[test]
     fn a_server_request_is_surfaced_and_answered() {
         let mut clipboard = ready();
-        clipboard.announce(vec![unicode_text()]);
+        clipboard.announce(vec![unicode_text()]).unwrap();
         let outputs = clipboard.process(&data_request(CF_UNICODETEXT)).unwrap();
         assert_eq!(
             outputs,
@@ -1239,7 +1278,7 @@ mod tests {
     #[test]
     fn the_host_can_answer_with_a_failure() {
         let mut clipboard = ready();
-        clipboard.announce(vec![unicode_text()]);
+        clipboard.announce(vec![unicode_text()]).unwrap();
         clipboard.process(&data_request(CF_UNICODETEXT)).unwrap();
         assert_eq!(
             clipboard.respond(None),
@@ -1257,7 +1296,7 @@ mod tests {
     #[test]
     fn a_request_for_an_unannounced_format_is_refused() {
         let mut clipboard = ready();
-        clipboard.announce(vec![unicode_text()]);
+        clipboard.announce(vec![unicode_text()]).unwrap();
         let outputs = clipboard.process(&data_request(1)).unwrap();
         assert_eq!(
             outputs,
@@ -1272,7 +1311,7 @@ mod tests {
     #[test]
     fn two_server_requests_are_answered_in_order() {
         let mut clipboard = ready();
-        clipboard.announce(vec![unicode_text()]);
+        clipboard.announce(vec![unicode_text()]).unwrap();
         for _ in 0..2 {
             assert_eq!(
                 clipboard.process(&data_request(CF_UNICODETEXT)).unwrap(),
@@ -1296,7 +1335,7 @@ mod tests {
     #[test]
     fn a_refusal_waits_behind_an_owed_answer() {
         let mut clipboard = ready();
-        clipboard.announce(vec![unicode_text()]);
+        clipboard.announce(vec![unicode_text()]).unwrap();
         clipboard.process(&data_request(CF_UNICODETEXT)).unwrap();
         assert!(clipboard.process(&data_request(1)).unwrap().is_empty());
         assert_eq!(
@@ -1313,7 +1352,7 @@ mod tests {
     #[test]
     fn server_requests_past_the_bound_are_refused_in_order() {
         let mut clipboard = ready();
-        clipboard.announce(vec![unicode_text()]);
+        clipboard.announce(vec![unicode_text()]).unwrap();
         for _ in 0..MAX_PENDING_SERVER_REQUESTS {
             assert_eq!(
                 clipboard.process(&data_request(CF_UNICODETEXT)).unwrap(),
@@ -1407,7 +1446,7 @@ mod tests {
     #[test]
     fn after_a_refused_format_list_requests_fail() {
         let mut clipboard = ready();
-        clipboard.announce(vec![unicode_text()]);
+        clipboard.announce(vec![unicode_text()]).unwrap();
         let refused = [0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00];
         clipboard.process(&refused).unwrap();
         let outputs = clipboard.process(&data_request(CF_UNICODETEXT)).unwrap();
@@ -1417,7 +1456,7 @@ mod tests {
                 None
             ))]
         );
-        clipboard.announce(vec![unicode_text()]);
+        clipboard.announce(vec![unicode_text()]).unwrap();
         let outputs = clipboard.process(&data_request(CF_UNICODETEXT)).unwrap();
         assert!(matches!(outputs[0], ClipboardOutput::DataRequested { .. }));
     }
@@ -1508,7 +1547,7 @@ mod tests {
     fn a_server_list_with_files_takes_no_lock() {
         let mut clipboard = ready();
         let outputs = clipboard
-            .process(&encode_format_list(&[file_list_format()], true))
+            .process(&encode_format_list(&[file_list_format()], true).unwrap())
             .unwrap();
         assert_eq!(
             sent(&outputs),
@@ -1562,7 +1601,7 @@ mod tests {
         server_copied(&mut clipboard, &[file_list_format()]);
         clipboard.request_file_list().unwrap();
         let files = vec![a_file("a.txt", 3), a_file("dir\\b.bin", 70_000)];
-        let list = pdu::encode_file_list(&files);
+        let list = pdu::encode_file_list(&files).unwrap();
         assert_eq!(
             clipboard
                 .process(&pdu::encode_format_data_response(Some(&list)))
@@ -1580,7 +1619,7 @@ mod tests {
         let mut clipboard = ready();
         server_copied(&mut clipboard, &[file_list_format()]);
         clipboard.request(FILE_LIST_ID).unwrap();
-        let list = pdu::encode_file_list(&[a_file("..", 1)]);
+        let list = pdu::encode_file_list(&[a_file("..", 1)]).unwrap();
         assert_eq!(
             clipboard
                 .process(&pdu::encode_format_data_response(Some(&list)))
@@ -1597,7 +1636,9 @@ mod tests {
     #[test]
     fn a_failed_file_list_releases_its_lock() {
         let answers = [
-            pdu::encode_format_data_response(Some(&pdu::encode_file_list(&[a_file("..\\x", 1)]))),
+            pdu::encode_format_data_response(Some(
+                &pdu::encode_file_list(&[a_file("..\\x", 1)]).unwrap(),
+            )),
             pdu::encode_format_data_response(None),
             vec![0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         ];
@@ -1824,7 +1865,7 @@ mod tests {
         assert_eq!(
             answer,
             vec![ClipboardOutput::Send(pdu::encode_format_data_response(
-                Some(&pdu::encode_file_list(&host_files()))
+                Some(&pdu::encode_file_list(&host_files()).unwrap())
             ))]
         );
     }
@@ -1849,7 +1890,9 @@ mod tests {
             clipboard.respond(Some(b"t")),
             vec![
                 pdu::encode_format_data_response(Some(b"t")),
-                pdu::encode_format_data_response(Some(&pdu::encode_file_list(&host_files()))),
+                pdu::encode_format_data_response(Some(
+                    &pdu::encode_file_list(&host_files()).unwrap()
+                )),
             ]
         );
     }
@@ -2158,6 +2201,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_format_name_holding_u0000_is_refused_and_changes_nothing() {
+        let bad = vec![
+            unicode_text(),
+            Format {
+                id: 0xC0A7,
+                name: "a\0bc".to_string(),
+            },
+            Format {
+                id: 0xC0A8,
+                name: "X".to_string(),
+            },
+        ];
+
+        let mut waiting = Clipboard::new();
+        waiting.announce(vec![unicode_text()]).unwrap();
+        assert_eq!(
+            waiting.announce(bad.clone()),
+            Err(AnnounceError::BadFormatName { index: 1 })
+        );
+        assert_eq!(waiting.local_formats, vec![unicode_text()]);
+
+        let mut clipboard = ready();
+        let files = clipboard
+            .announce_files(host_files(), vec![unicode_text()])
+            .unwrap();
+        let formats = clipboard.local_formats.clone();
+        assert_eq!(
+            clipboard.announce(bad.clone()),
+            Err(AnnounceError::BadFormatName { index: 1 })
+        );
+        assert_eq!(
+            clipboard.announce_files(vec![a_file("other.txt", 1)], bad),
+            Err(FileAnnounceError::BadFormatName { index: 1 })
+        );
+        assert_eq!(clipboard.local_formats, formats);
+        assert_eq!(clipboard.current_files, files.list_id);
+        assert_eq!(clipboard.announced.len(), 1);
+        assert_eq!(
+            clipboard.local_file_list_format,
+            Some(file_list_format_in(&files))
+        );
+    }
+
     fn lock(clip_data_id: u32) -> Vec<u8> {
         pdu::encode_lock_clip_data(clip_data_id)
     }
@@ -2232,7 +2319,7 @@ mod tests {
     fn an_unlocked_list_is_released_by_the_next_announcement() {
         let mut clipboard = ready();
         let files = clipboard.announce_files(host_files(), Vec::new()).unwrap();
-        let text = clipboard.announce(vec![unicode_text()]);
+        let text = clipboard.announce(vec![unicode_text()]).unwrap();
         assert_eq!(text.released, files.list_id);
         assert_eq!(text.list_id, None);
         assert_eq!(
@@ -2338,7 +2425,7 @@ mod tests {
             released,
             vec![first.list_id.unwrap(), second.list_id.unwrap()]
         );
-        assert_eq!(sent(&outputs)[1], encode_format_list(&[], true));
+        assert_eq!(sent(&outputs)[1], encode_format_list(&[], true).unwrap());
         assert_eq!(
             clipboard.respond_file_size(1, Some(1)),
             Err(FileRespondError::NotRequested)
@@ -2362,7 +2449,7 @@ mod tests {
     #[test]
     fn a_new_monitor_ready_forgets_the_old_sequence() {
         let mut clipboard = ready();
-        clipboard.announce(vec![unicode_text()]);
+        clipboard.announce(vec![unicode_text()]).unwrap();
         server_copied(&mut clipboard, &[file_list_format()]);
         clipboard.request_file_list().unwrap();
         let (stream_id, _) = clipboard

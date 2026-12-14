@@ -26,7 +26,99 @@ hand-rolled here, but it decides the dependency, not the encoders.
   A misread here silently reinterprets a graphics stream as a TPKT header.
 - **`ReadCursor` is the single read primitive**, and it is read-side only for now —
   there is no `WriteCursor` and no object-safe `Encode`/`Decode` trait pair; encoders
-  build `Vec<u8>` directly.
+  build `Vec<u8>` directly. Two helpers beside the readers `cursor::read_utf16_fixed` and
+  `utf16_string` write the null-terminated UTF-16 strings named here: `cursor::put_utf16_fixed` a
+  fixed-width field (the Client Core Data strings, the time zone names, the clipboard file name
+  (#705) and a short format name), and `cursor::put_utf16_nul` a variable-length one (the Client
+  Info strings, a long format name and the `rdpdr` computer name, #707). Both refuse a string
+  holding U+0000 with `EncodeError::InvalidField`, since the reader ends the string at the first
+  null unit and would hand back a shorter one (#706), or, in a long Format List, read what follows
+  as another format (#707). Their ANSI counterparts `cursor::put_ansi_nul` and `put_ansi_fixed`
+  (#708) refuse it the same way: `license::encode_new_license_request` writes its
+  `ClientUserName` and `ClientMachineName` through `put_ansi_nul` (#707, #708), and
+  `gcc::ChannelDef::new` its fixed-width 8-byte name through `put_ansi_fixed`, returning
+  `Result<Self, EncodeError>` (`TooLong` past 7 characters, `InvalidField` for a name that is
+  not ASCII or holds U+0000; the signature was the maintainer's call at #708's question,
+  2026-12-14). `ChannelDef::name` is a public byte array, so `ClientNetworkData::encode_into`
+  also refuses, writing nothing, a name with a byte other than NUL after a NUL
+  (`ChannelDef::name_holds_nul`). The RD Gateway's `tsgu::UnicodeString::from_str_nul` and
+  `PaaCookie::from_token` write through `put_utf16_nul` and return `Result` (#708). The maintainer
+  set the rule's unit to every null-terminated string at #706's ask-it (2026-12-14); these are
+  the writers #706, #707 and #708 hold to it. **One exception, the maintainer's call at #707's
+  ask-it (2026-12-14)**: `cliprdr::encode_unicode_text` writes `CF_UNICODETEXT` data as given,
+  U+0000 included, since it is text a user copied rather than a name, and Windows ends it at its
+  first null too, so refusing it would fail a paste that works locally. An 8-byte channel name
+  with no NUL at all is written as given; the reader takes all 8 bytes.
+- **The encoders named here refuse what their length fields cannot carry; they never truncate.**
+  `fastpath::encode_pdu` refuses an update past its 16-bit `size` and a PDU past the 15-bit
+  header length (0x7FFF bytes); `share::encode_share_control` and `encode_share_data` refuse a
+  `totalLength` or `uncompressedLength` past 65535 (#700). `per::write_length` takes the length
+  as `usize` with the field it names and refuses one past `per::MAX_LENGTH` (0x7FFF), so no caller
+  casts it to `u16` first; `ber::write_octet_string` refuses a value past 65535 bytes, the most
+  the `0x82` length form carries; `gcc::encode_conference_create_request` and
+  `mcs::encode_connect_initial` refuse GCC blocks whose `connectPDU` is past 0x7FFF bytes, which
+  holds the Connect-Initial's own BER lengths inside 65535 too; `capability::encode_confirm_active`
+  refuses a `lengthSourceDescriptor`, `numberCapabilities` or `lengthCombinedCapabilities` past
+  65535 (#702). `tpkt::encode` refuses a frame past 65535 bytes; `CapabilitySet::encode` a set
+  past its `lengthCapability`; `gcc::ClientGccBlocks::encode` a block past its
+  `TS_UD_HEADER.length`, which only the Network block's channels reach (5460 fit);
+  `license::encode_new_license_request` and `encode_platform_challenge_response` a blob past its
+  `wBlobLen` or a message past its `wMsgSize`; `rdpsnd::encode_client_formats` a body past its
+  `BodySize`. `per::write_octet_string` and `write_numeric_string` pass `write_length`'s refusal
+  on as it comes, and refuse a string shorter than its SIZE lower bound with
+  `EncodeError::InvalidField` (#703). `gcc::ClientCoreData::encode_into` refuses a `clientName`
+  past 15 UTF-16 code units and an `imeFileName` or `clientDigProductId` past 31, the widths of
+  their fixed fields with a null terminator; `client_info::ClientInfo::encode_body_into` and
+  `encode` a string past the 65535 bytes of its `cb*` length and a time zone name past 31 code
+  units; `CapabilitySet::encode` a Bitmap Codecs set past the 255 its `bitmapCodecCount` carries;
+  `egfx::encode_caps_advertise` more than 65535 capsets, `egfx::wrap_uncompressed` a blob past
+  65535 segments of 65535 bytes, and `rdpdr::encode_client_capabilities` more than 65535 sets
+  (#704). `cliprdr::encode_file_list` refuses a file name past 259 UTF-16 code units, the width
+  of its 520-byte field with a null terminator; `finalization::encode_persistent_key_lists` more
+  than five caches or a cache past the 65535 keys its `totalEntriesCacheN` states;
+  `CapabilitySet::encode` a revision 2 Bitmap Cache set past five caches or a cache whose
+  `NumEntries` is past its 31 bits (#705); `encode_persistent_key_lists` refuses five totals
+  past the 262,144 `[MS-RDPBCGR]` 2.2.1.17.1 allows together, which the core, holding the five
+  caches to `BITMAP_CACHE_REV2_MAX_ENTRIES`, cannot reach (#706). An `_into` encoder that refuses leaves `out` as it
+  was. Each refusal past a length, a count or a fixed width is an `EncodeError::TooLong`.
+  One encoder cuts, because the spec requires it: `cliprdr::encode_format_list` without long
+  format names writes each name into its 32-byte `formatName` cut to 15 UTF-16 code units and a
+  null terminator, since `[MS-RDPECLIP]` 2.2.3.1.1.1 says a name that does not fit "MUST be
+  truncated" (#706). It cuts after the last whole character within 15 units, so a surrogate pair
+  is never split into a unit the receiver reads as U+FFFD, and refuses a name holding U+0000
+  wherever it is, kept or cut, so a name is refused in both forms alike (#707).
+  With `capsSetCount` held, a Caps Advertise's 32-bit `pduLength` is at most 8 + 2 + 65535 × 24
+  bytes; with `segmentCount` held, `wrap_uncompressed`'s `uncompressedSize` is at most
+  0xFFFE0001, inside its 32 bits, and each segment's size at most 65536 (#704). The core reaches
+  none of the #704 refusals: `advertise::check` holds the Client Info and Client Core Data
+  strings below their fields and the codecs to 255, the Graphics Pipeline advertises each honoured
+  version at most once, and device redirection sends two capability sets. Nor the #705 ones:
+  `Clipboard::announce_files` refuses a name past 259 units first,
+  `advertise::check_persistent_bitmaps` holds each of the five caches' keys to 65535, and
+  `advertise::check_confirm_active` refuses a revision 2 set past its fields. Nor the U+0000
+  refusals (#706, #707): `advertise::check` refuses one in the Client Core Data strings, the time
+  zone names and the Client Info strings (`ConnectConfigError::Nul`), which holds the New License
+  Request's user and client names too; `Clipboard::announce` and `announce_files` in a format
+  name (`BadFormatName`) and `announce_files` in a file name; `DeviceRedirection::new` in the
+  computer name (`DriveError::ComputerName`); each first. Nor the #708 ones: `advertise::check`
+  refuses a channel name with a byte other than NUL after a NUL
+  (`ConnectConfigError::Nul { field: "channels" }`), and `GatewayStateMachine::new` a
+  `client_name` or `target_host` holding U+0000 (`GatewayConfigError::Nul`), each first.
+  `input::encode_fastpath_input` needs no check: 1–255 events of at most 7 bytes each make at
+  most 1789 bytes, inside the 15-bit length.
+  Nor do a Bitmap Codecs set's `codecPropertiesLength` and an audio format's `cbSize`: each
+  counts bytes inside the length that encloses it, which is refused first, so a codec's properties
+  reach the wire at most 65511 bytes and one format's extra bytes at most 65497 (#703, measured by
+  its boundary tests), and `wNumberOfFormats` counts formats of at least 18 bytes each inside
+  `BodySize`. The core reaches none of these refusals: its TPKT payloads are
+  `mcs::encode_send_data_request`'s, refused past 0x7FFF, the Connect-Initial, whose `connectPDU`
+  is refused past 0x7FFF, or fixed-size, and the client's audio formats are server formats taken
+  at most once each, so its body is no longer than the server's.
+  A fast-path update too large for one PDU is refused, not split into `FP_FRAGMENT_FIRST/NEXT/LAST` sections: no consumer needs
+  fragmentation (a host's test server sends 64×64 tiles, which fit). ironrdp-pdu 0.11.0
+  does not split either; its `FastPathHeader` refuses only a length past `u16::MAX`
+  and writes one in 0x8000..=0xFFFF as `length | 0x8000` (`per::write_long_length`),
+  dropping the top bit.
 - **BER and PER are implemented only as far as the connect sequence needs.** They
   are not general codecs, and nothing says so at their module boundary.
 
@@ -37,10 +129,11 @@ hand-rolled here, but it decides the dependency, not the encoders.
   `encode_connection_request`, `decode_connection_confirm`
 - `justrdp-pdu/src/fastpath.rs` — `is_fastpath`, `frame_len`, `decode_updates`,
   `encode_pdu`
-- `justrdp-pdu/src/cursor.rs` — `ReadCursor`
-- `justrdp-pdu/src/ber.rs` — `read_length`, `read_integer`, `read_octet_string`,
+- `justrdp-pdu/src/cursor.rs` — `ReadCursor`, `utf16_string`, `read_utf16_fixed`, `put_utf16_fixed` (#705),
+  `put_utf16_nul`, `refuse_nul` (#707), `put_ansi_nul`, `put_ansi_fixed`, `HOLDS_NUL` (#708)
+- `justrdp-pdu/src/ber.rs` — `read_length`, `read_integer`, `read_octet_string`, `write_octet_string`,
   `read_sequence_tag`, `read_application_tag`, `read_bool`, `read_enumerated`
-- `justrdp-pdu/src/per.rs` — `read_length`, `MAX_LENGTH`, `read_choice`, `read_enum`,
+- `justrdp-pdu/src/per.rs` — `read_length`, `write_length`, `MAX_LENGTH`, `read_choice`, `read_enum`,
   `read_octet_string`, `read_numeric_string`, `read_object_id`, `read_u16`,
   `read_padding`
 - `justrdp-pdu/src/error.rs` — `DecodeError`, `EncodeError` (#670)

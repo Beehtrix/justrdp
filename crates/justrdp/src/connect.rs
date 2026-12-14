@@ -35,7 +35,7 @@ pub struct ConnectConfig {
     /// defaulted, derived, or overridden by the machine (except `server_selected_protocol`).
     /// `client_name` is at most [`crate::advertise::MAX_CLIENT_NAME_UNITS`] UTF-16 code units,
     /// since the New License Request sends it whole, and `ime_file_name` and `dig_product_id` at
-    /// most [`gcc::MAX_CORE_STRING_UNITS`].
+    /// most [`gcc::MAX_CORE_STRING_UNITS`]; none of the three holds U+0000.
     pub core: gcc::ClientCoreData,
     /// The Client Security Data: all-zero with TLS transport security, the methods to offer under
     /// [`Self::standard_security`].
@@ -99,7 +99,9 @@ pub struct LicenseEntropy {
     pub premaster_secret: [u8; license::PREMASTER_SECRET_SIZE],
 }
 
-/// Caller-supplied fields of the Client Info PDU. Every field reaches the wire verbatim.
+/// Caller-supplied fields of the Client Info PDU. Every field reaches the wire verbatim, and no
+/// string holds U+0000, which the server reads as the string's end ([`crate::advertise::check`]
+/// refuses one).
 ///
 /// There is deliberately **no password field**: the sans-IO machine never holds secrets
 /// (ADR-0002; `docs/map/territory/nla-credssp.md`). Under NLA the session logs on with the
@@ -579,13 +581,20 @@ pub struct ConnectStateMachine {
     key_list_sent: bool,
 }
 
+const SOURCE_DESCRIPTOR: &[u8] = b"justrdp\0";
+
+pub(crate) fn confirm_active_pdu_len(capabilities: &[CapabilitySet]) -> Result<usize, EncodeError> {
+    Ok(share::ShareControlHeader::ENCODED_LEN
+        + capability::confirm_active_len(SOURCE_DESCRIPTOR, capabilities)?)
+}
+
 pub(crate) fn confirm_active_pdu(
     user_channel_id: u16,
     share_id: u32,
     pdu_source: u16,
     capabilities: &[CapabilitySet],
     (desktop_width, desktop_height): (u16, u16),
-) -> Vec<u8> {
+) -> Result<Vec<u8>, EncodeError> {
     let mut caps = capabilities.to_vec();
     for set in &mut caps {
         if let CapabilitySet::Bitmap(bitmap) = set {
@@ -597,7 +606,7 @@ pub(crate) fn confirm_active_pdu(
         share::PDU_TYPE_CONFIRM_ACTIVE,
         user_channel_id,
         share_id,
-        &capability::encode_confirm_active(pdu_source, b"justrdp\0", &caps),
+        &capability::encode_confirm_active(pdu_source, SOURCE_DESCRIPTOR, &caps)?,
     )
 }
 
@@ -681,9 +690,10 @@ impl ConnectStateMachine {
                     ..NegRequest::new(self.config.requested)
                 }
                 .encode();
-                let tpdu = x224::encode_connection_request(&neg)
+                let frame = x224::encode_connection_request(&neg)
+                    .and_then(|tpdu| tpkt::encode(&tpdu))
                     .expect("the core's RDP_NEG_REQ and correlation info are at most 44 bytes");
-                vec![Action::WriteBytes(tpkt::encode(&tpdu))]
+                vec![Action::WriteBytes(frame)]
             }
             (stage, Event::Received(bytes)) if stage.accepts_received() => {
                 self.inbox.extend_from_slice(bytes);
@@ -761,8 +771,14 @@ impl ConnectStateMachine {
                 channels: self.config.channels.clone(),
             },
         };
-        let body = mcs::encode_connect_initial(&blocks);
-        vec![Action::WriteBytes(tpkt::encode(&x224::encode_data(&body)))]
+        let frame = mcs::encode_connect_initial(&blocks)
+            .and_then(|body| tpkt::encode(&x224::encode_data(&body)))
+            .expect(
+                "advertise::check holds the static channels to 31 with no channel name read \
+                 shorter, and the Client Core Data strings to their fields with no U+0000, and the rest of the GCC blocks is fixed-size, \
+                 within which the Conference Create Request fits 0x7FFF bytes",
+            );
+        vec![Action::WriteBytes(frame)]
     }
 
     /// Process as many complete TPKT frames as the inbox holds. Stops on the first failure or
@@ -1004,12 +1020,14 @@ impl ConnectStateMachine {
         certificate_action
             .into_iter()
             .chain([
-                Action::WriteBytes(tpkt::encode(&x224::encode_data(
-                    &mcs::encode_erect_domain_request(),
-                ))),
-                Action::WriteBytes(tpkt::encode(&x224::encode_data(
-                    &mcs::encode_attach_user_request(),
-                ))),
+                Action::WriteBytes(
+                    tpkt::encode(&x224::encode_data(&mcs::encode_erect_domain_request()))
+                        .expect("an Erect Domain Request is fixed-size"),
+                ),
+                Action::WriteBytes(
+                    tpkt::encode(&x224::encode_data(&mcs::encode_attach_user_request()))
+                        .expect("an Attach User Request is fixed-size"),
+                ),
             ])
             .collect()
     }
@@ -1133,10 +1151,14 @@ impl ConnectStateMachine {
             .pending_joins
             .iter()
             .map(|&channel_id| {
-                Action::WriteBytes(tpkt::encode(&x224::encode_data(
-                    &mcs::encode_channel_join_request(self.user_channel_id, channel_id)
-                        .expect("the user channel id was decoded at or above the 1001 base"),
-                )))
+                Action::WriteBytes(
+                    mcs::encode_channel_join_request(self.user_channel_id, channel_id)
+                        .and_then(|request| tpkt::encode(&x224::encode_data(&request)))
+                        .expect(
+                            "the user channel id was decoded at or above the 1001 base, and a \
+                             Channel Join Request is fixed-size",
+                        ),
+                )
             })
             .collect();
         self.stage = Stage::ChannelJoin { selected };
@@ -1232,14 +1254,15 @@ impl ConnectStateMachine {
         }
         let payload = if let Some(security) = self.security.as_mut() {
             let mut body = Vec::new();
-            info.encode_body_into(&mut body);
-            security.protect_slow_path(client_info::SEC_INFO_PKT, &body)
+            info.encode_body_into(&mut body)
+                .map(|()| security.protect_slow_path(client_info::SEC_INFO_PKT, &body))
         } else {
             info.encode()
         };
-        actions.push(self.send_clear(&payload).expect(
+        actions.push(payload.and_then(|payload| self.send_clear(&payload)).expect(
             "advertise::check holds the Client Info strings to their MS-RDPBCGR 2.2.1.11.1.1 \
-             maxima, within which the PDU fits 0x7FFF bytes",
+             maxima and free of U+0000, within which each fits its field and the PDU fits \
+             0x7FFF bytes",
         ));
 
         self.stage = Stage::Licensing { selected };
@@ -1261,14 +1284,20 @@ impl ConnectStateMachine {
 
     /// Wrap an I/O-channel payload (security header / share PDU and inward) into a complete
     /// outbound frame: MCS Send Data Request → X.224 Data → TPKT.
-    fn send_io(&mut self, payload: &[u8]) -> Result<Action, EncodeError> {
-        match self.security.as_mut() {
-            Some(security) => {
-                let protected = security.protect_slow_path(0, payload);
-                self.send_clear(&protected)
-            }
-            None => self.send_clear(payload),
-        }
+    fn send_io(&mut self, payload: Result<Vec<u8>, EncodeError>) -> Action {
+        payload
+            .and_then(|payload| match self.security.as_mut() {
+                Some(security) => {
+                    let protected = security.protect_slow_path(0, &payload);
+                    self.send_clear(&protected)
+                }
+                None => self.send_clear(&payload),
+            })
+            .expect(
+                "the connect's I/O PDUs fit 0x7FFF bytes: advertise::check measured the Confirm \
+                 Active with the security header counted, the finalization PDUs are fixed-size \
+                 and a persistent key list PDU holds at most 169 keys",
+            )
     }
 
     /// [`Self::send_io`] without the security layer. A licensing PDU carries its own basic
@@ -1276,7 +1305,7 @@ impl ConnectStateMachine {
     fn send_clear(&self, payload: &[u8]) -> Result<Action, EncodeError> {
         Ok(Action::WriteBytes(tpkt::encode(&x224::encode_data(
             &mcs::encode_send_data_request(self.user_channel_id, self.io_channel_id, payload)?,
-        ))))
+        ))?))
     }
 
     /// One licensing message arrived (MS-RDPELE 3.2.5). Advances to capability exchange on
@@ -1367,9 +1396,9 @@ impl ConnectStateMachine {
                     branch = "license-request",
                     "server License Request; New License Request sent"
                 );
-                Ok(vec![self.send_clear(&msg).expect(
-                    "advertise::check holds the user and client names to their maxima, within \
-                     which the New License Request fits 0x7FFF bytes",
+                Ok(vec![msg.and_then(|msg| self.send_clear(&msg)).expect(
+                    "advertise::check holds the user and client names to their maxima and free \
+                     of U+0000, within which the New License Request fits 0x7FFF bytes",
                 )])
             }
             license::MSG_PLATFORM_CHALLENGE => {
@@ -1406,7 +1435,7 @@ impl ConnectStateMachine {
                     &license_crypto::rc4(&keys.license_key, &hwid),
                     &mac,
                 );
-                let answer = self.send_clear(&msg).map_err(|_| {
+                let answer = msg.and_then(|msg| self.send_clear(&msg)).map_err(|_| {
                     ConnectError::Decode(justrdp_pdu::DecodeError::InvalidField {
                         field: "PLATFORM_CHALLENGE.EncryptedPlatformChallenge",
                         reason: "too long for its response to fit a Send Data Request",
@@ -1569,7 +1598,13 @@ impl ConnectStateMachine {
                         keys[usize::from(bitmap.cache_id)].push(bitmap.key);
                     }
                     let keys: Vec<&[u64]> = keys.iter().map(Vec::as_slice).collect();
-                    for body in finalization::encode_persistent_key_lists(&keys) {
+                    let bodies = finalization::encode_persistent_key_lists(&keys).expect(
+                        "five caches, and advertise::check_persistent_bitmaps held each to the \
+                         65535 keys its totalEntriesCache field states and to its entries, which \
+                         advertise::check holds to BITMAP_CACHE_REV2_MAX_ENTRIES: 72,879 keys at \
+                         most, inside the 262,144 of the five together",
+                    );
+                    for body in bodies {
                         batch.push((share::PDU_TYPE2_BITMAPCACHE_PERSISTENT_LIST, body));
                     }
                     tracing::debug!(
@@ -1580,24 +1615,16 @@ impl ConnectStateMachine {
                     self.announced_bitmaps = bitmaps;
                 }
                 batch.push((share::PDU_TYPE2_FONT_LIST, finalization::encode_font_list()));
-                let mut actions = vec![self.send_io(&confirm).expect(
-                    "advertise::check measured this Confirm Active, security header \
-                         included, against 0x7FFF bytes",
-                )];
+                let mut actions = vec![self.send_io(confirm)];
                 for (pdu_type2, body) in batch {
-                    actions.push(
-                        self.send_io(&share::encode_share_data(
-                            self.user_channel_id,
-                            header.share_id,
-                            share::STREAM_MED,
-                            pdu_type2,
-                            &body,
-                        ))
-                        .expect(
-                            "finalization PDUs are fixed-size and a persistent key list PDU holds \
-                             at most 169 keys",
-                        ),
+                    let pdu = share::encode_share_data(
+                        self.user_channel_id,
+                        header.share_id,
+                        share::STREAM_MED,
+                        pdu_type2,
+                        &body,
                     );
+                    actions.push(self.send_io(pdu));
                 }
                 tracing::debug!(
                     target: "rdp_demand_active",
@@ -1962,7 +1989,7 @@ pub(crate) mod tests {
     fn wrap_confirm(nego: [u8; 8]) -> Vec<u8> {
         let mut cc = vec![0x0E, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00];
         cc.extend_from_slice(&nego);
-        justrdp_pdu::tpkt::encode(&cc)
+        justrdp_pdu::tpkt::encode(&cc).unwrap()
     }
 
     /// A Connection Confirm carrying an `RDP_NEG_RSP` selecting `selected`.
@@ -2238,7 +2265,7 @@ pub(crate) mod tests {
         // Confirm — a malformed response, distinct from a partial read.
         let mut cc = vec![0x0E, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00];
         cc.extend_from_slice(&[0x02, 0x00, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00]);
-        let frame = justrdp_pdu::tpkt::encode(&cc);
+        let frame = justrdp_pdu::tpkt::encode(&cc).unwrap();
         let actions = sm.process(Event::Received(&frame));
         assert!(matches!(
             actions.as_slice(),
@@ -2263,7 +2290,7 @@ pub(crate) mod tests {
 
     /// A TPKT + X.224 DT frame around an ironrdp-encoded MCS BER body.
     fn frame_mcs(body: &[u8]) -> Vec<u8> {
-        justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(body))
+        justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(body)).unwrap()
     }
 
     /// An ironrdp-encoded server Connect-Response: io channel 1003, channel IDs answering the
@@ -3093,7 +3120,7 @@ pub(crate) mod tests {
         sets.extend(extra);
         let mut caps = Vec::new();
         for set in &sets {
-            set.encode(&mut caps);
+            set.encode(&mut caps).unwrap();
         }
         let mut body = Vec::new();
         body.extend_from_slice(&4u16.to_le_bytes());
@@ -3103,7 +3130,7 @@ pub(crate) mod tests {
         body.extend_from_slice(&0u16.to_le_bytes());
         body.extend_from_slice(&caps);
         body.extend_from_slice(&0u32.to_le_bytes()); // sessionId
-        share::encode_share_control(share::PDU_TYPE_DEMAND_ACTIVE, 1002, SHARE_ID, &body)
+        share::encode_share_control(share::PDU_TYPE_DEMAND_ACTIVE, 1002, SHARE_ID, &body).unwrap()
     }
 
     /// The five outbound frames the machine must emit in response to Demand Active:
@@ -3120,8 +3147,9 @@ pub(crate) mod tests {
             share::PDU_TYPE_CONFIRM_ACTIVE,
             1007,
             SHARE_ID,
-            &capability::encode_confirm_active(1002, b"justrdp\0", &caps),
-        );
+            &capability::encode_confirm_active(1002, b"justrdp\0", &caps).unwrap(),
+        )
+        .unwrap();
         let mut expected = vec![Action::WriteBytes(frame_io(&confirm))];
         let batch = [
             (
@@ -3139,13 +3167,10 @@ pub(crate) mod tests {
             (share::PDU_TYPE2_FONT_LIST, finalization::encode_font_list()),
         ];
         for (pdu_type2, body) in batch {
-            expected.push(Action::WriteBytes(frame_io(&share::encode_share_data(
-                1007,
-                SHARE_ID,
-                share::STREAM_MED,
-                pdu_type2,
-                &body,
-            ))));
+            expected.push(Action::WriteBytes(frame_io(
+                &share::encode_share_data(1007, SHARE_ID, share::STREAM_MED, pdu_type2, &body)
+                    .unwrap(),
+            )));
         }
         expected
     }
@@ -3155,11 +3180,12 @@ pub(crate) mod tests {
         tpkt::encode(&x224::encode_data(
             &mcs::encode_send_data_request(1007, 1003, payload).unwrap(),
         ))
+        .unwrap()
     }
 
     /// A server Share Data PDU on the synthetic share.
     fn server_share_data(pdu_type2: u8, body: &[u8]) -> Vec<u8> {
-        share::encode_share_data(1002, SHARE_ID, share::STREAM_MED, pdu_type2, body)
+        share::encode_share_data(1002, SHARE_ID, share::STREAM_MED, pdu_type2, body).unwrap()
     }
 
     /// Past licensing (short-circuit), awaiting Demand Active.
@@ -3202,13 +3228,10 @@ pub(crate) mod tests {
             rgba: vec![1, 2, 3, 255],
         };
         let data = |pdu_type2: u8, body: &[u8]| {
-            Action::WriteBytes(frame_io(&share::encode_share_data(
-                1007,
-                SHARE_ID,
-                share::STREAM_MED,
-                pdu_type2,
-                body,
-            )))
+            Action::WriteBytes(frame_io(
+                &share::encode_share_data(1007, SHARE_ID, share::STREAM_MED, pdu_type2, body)
+                    .unwrap(),
+            ))
         };
         let request_control = data(
             share::PDU_TYPE2_CONTROL,
@@ -3216,7 +3239,7 @@ pub(crate) mod tests {
         );
         let key_list = data(
             share::PDU_TYPE2_BITMAPCACHE_PERSISTENT_LIST,
-            &finalization::encode_persistent_key_lists(&[&[bitmap.key]])[0],
+            &finalization::encode_persistent_key_lists(&[&[bitmap.key]]).unwrap()[0],
         );
         let font_list = data(
             share::PDU_TYPE2_FONT_LIST,
@@ -3464,7 +3487,8 @@ pub(crate) mod tests {
             &encrypted_premaster,
             "sm-user",
             "sm-test",
-        );
+        )
+        .unwrap();
         assert_eq!(actions, vec![Action::WriteBytes(frame_io(&expected))]);
     }
 
@@ -3484,7 +3508,8 @@ pub(crate) mod tests {
             &encrypted_premaster,
             "sm-user",
             "sm-test",
-        );
+        )
+        .unwrap();
         assert_eq!(actions, vec![Action::WriteBytes(frame_io(&expected))]);
 
         // 2. Platform Challenge (RC4 + MAC under the derived keys) → byte-exact response.
@@ -3518,7 +3543,8 @@ pub(crate) mod tests {
             &license_crypto::rc4(&keys.license_key, &response),
             &license_crypto::rc4(&keys.license_key, &hwid),
             &license_crypto::mac_data(&keys.mac_salt, &[&response[..], &hwid].concat()),
-        );
+        )
+        .unwrap();
         assert_eq!(actions, vec![Action::WriteBytes(frame_io(&expected))]);
 
         // 3. New License (MAC-verified) ends the exchange; the machine is now waiting for
@@ -3596,7 +3622,8 @@ pub(crate) mod tests {
             &vec![0; 8 + challenge_plain.len()],
             &[0; 20],
             &[0; 16],
-        );
+        )
+        .unwrap();
         assert!(response.len() > 0x7FFF, "its response does not");
 
         let actions = sm.process(Event::Received(&server_io_frame(&message)));
@@ -3615,7 +3642,8 @@ pub(crate) mod tests {
     fn deactivate_all_before_demand_active_is_discarded() {
         let mut sm = capability_waiting();
         let deactivate =
-            share::encode_share_control(share::PDU_TYPE_DEACTIVATE_ALL, 1002, SHARE_ID, &[]);
+            share::encode_share_control(share::PDU_TYPE_DEACTIVATE_ALL, 1002, SHARE_ID, &[])
+                .unwrap();
         let actions = sm.process(Event::Received(&server_io_frame(&deactivate)));
         assert!(actions.is_empty(), "DeactivateAll is decoded and discarded");
         assert_eq!(sm.stage(), "capability-exchange");
@@ -3920,7 +3948,8 @@ pub(crate) mod tests {
     fn deactivate_during_finalization_reruns_capability_exchange() {
         let mut sm = finalizing();
         let deactivate =
-            share::encode_share_control(share::PDU_TYPE_DEACTIVATE_ALL, 1002, SHARE_ID, &[]);
+            share::encode_share_control(share::PDU_TYPE_DEACTIVATE_ALL, 1002, SHARE_ID, &[])
+                .unwrap();
         let actions = sm.process(Event::Received(&server_io_frame(&deactivate)));
         assert!(actions.is_empty());
         assert_eq!(sm.stage(), "capability-exchange");
@@ -3942,7 +3971,8 @@ pub(crate) mod tests {
         body.extend_from_slice(&9u16.to_le_bytes()); // 9 capsets, none present
         body.extend_from_slice(&0u16.to_le_bytes());
         let frame =
-            share::encode_share_control(share::PDU_TYPE_DEMAND_ACTIVE, 1002, SHARE_ID, &body);
+            share::encode_share_control(share::PDU_TYPE_DEMAND_ACTIVE, 1002, SHARE_ID, &body)
+                .unwrap();
         let actions = sm.process(Event::Received(&server_io_frame(&frame)));
         assert!(
             matches!(
@@ -4096,7 +4126,7 @@ pub(crate) mod tests {
 
     /// TPKT + an X.224 Disconnect Request TPDU (X.224 13.5) with `reason` and no variable part.
     fn disconnect_request_frame(reason: u8) -> Vec<u8> {
-        tpkt::encode(&[0x06, 0x80, 0x00, 0x00, 0x00, 0x00, reason])
+        tpkt::encode(&[0x06, 0x80, 0x00, 0x00, 0x00, 0x00, reason]).unwrap()
     }
 
     #[test]
@@ -4134,7 +4164,8 @@ pub(crate) mod tests {
         // Additional-information parameter (X.224 13.5.4 a) in the variable part.
         let frame = tpkt::encode(&[
             0x0A, 0x80, 0x00, 0x00, 0x00, 0x00, 0x85, 0xE0, 0x02, 0xAA, 0xBB,
-        ]);
+        ])
+        .unwrap();
         for (i, (_, mut sm)) in each_mcs_stage().into_iter().enumerate() {
             assert_eq!(
                 sm.process(Event::Received(&frame)),
@@ -4149,7 +4180,7 @@ pub(crate) mod tests {
     #[test]
     fn a_truncated_disconnect_request_stays_a_decode_error() {
         // LI declares six header bytes; the reason octet is missing.
-        let frame = tpkt::encode(&[0x06, 0x80, 0x00, 0x00, 0x00, 0x00]);
+        let frame = tpkt::encode(&[0x06, 0x80, 0x00, 0x00, 0x00, 0x00]).unwrap();
         for (i, (_, mut sm)) in each_mcs_stage().into_iter().enumerate() {
             let actions = sm.process(Event::Received(&frame));
             assert!(
@@ -4169,7 +4200,7 @@ pub(crate) mod tests {
             [0x06, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x80],
             [0x06, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00],
         ] {
-            let frame = tpkt::encode(&tpdu);
+            let frame = tpkt::encode(&tpdu).unwrap();
             for (i, (_, mut sm)) in each_mcs_stage().into_iter().enumerate() {
                 let actions = sm.process(Event::Received(&frame));
                 assert!(
@@ -4218,7 +4249,7 @@ pub(crate) mod tests {
             &[0x06, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x80][..],
         ] {
             let mut sm = negotiating();
-            let actions = sm.process(Event::Received(&tpkt::encode(tpdu)));
+            let actions = sm.process(Event::Received(&tpkt::encode(tpdu).unwrap()));
             assert!(
                 matches!(
                     actions.as_slice(),
@@ -4240,7 +4271,7 @@ pub(crate) mod tests {
 
     fn set_len(set: &CapabilitySet) -> usize {
         let mut out = Vec::new();
-        set.encode(&mut out);
+        set.encode(&mut out).unwrap();
         out.len()
     }
 

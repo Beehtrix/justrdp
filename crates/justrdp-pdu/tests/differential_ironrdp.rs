@@ -19,7 +19,7 @@ use ironrdp_pdu::x224::X224;
 fn our_connection_request(protocols: SecurityProtocol) -> Vec<u8> {
     let neg = NegRequest::new(protocols).encode();
     let tpdu = justrdp_pdu::x224::encode_connection_request(&neg).unwrap();
-    justrdp_pdu::tpkt::encode(&tpdu)
+    justrdp_pdu::tpkt::encode(&tpdu).unwrap()
 }
 
 /// Build a Connection Confirm frame (TPKT + X.224 CC + RDP_NEG_RSP) selecting `selected`.
@@ -27,7 +27,7 @@ fn confirm_frame(selected: SecurityProtocol) -> Vec<u8> {
     let [s0, s1, s2, s3] = selected.bits().to_le_bytes();
     let mut cc = vec![0x0E, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00];
     cc.extend_from_slice(&[0x02, 0x00, 0x08, 0x00, s0, s1, s2, s3]);
-    justrdp_pdu::tpkt::encode(&cc)
+    justrdp_pdu::tpkt::encode(&cc).unwrap()
 }
 
 #[test]
@@ -57,7 +57,8 @@ fn our_correlation_info_decodes_identically_in_ironrdp() {
     };
     let frame = justrdp_pdu::tpkt::encode(
         &justrdp_pdu::x224::encode_connection_request(&neg.encode()).unwrap(),
-    );
+    )
+    .unwrap();
 
     let parsed: X224<IronRequest> = ironrdp_decode(&frame).expect("ironrdp decodes our CR");
     assert_eq!(parsed.0.protocol.bits(), protocols.bits());
@@ -151,7 +152,7 @@ fn our_gcc_blocks() -> gcc::ClientGccBlocks {
 fn our_connect_initial_decodes_identically_in_ironrdp() {
     // justrdp encodes the full MCS Connect-Initial (BER + T.124 PER wrapper + GCC blocks);
     // ironrdp must parse back every caller-policy field bit-for-bit.
-    let body = mcs::encode_connect_initial(&our_gcc_blocks());
+    let body = mcs::encode_connect_initial(&our_gcc_blocks()).unwrap();
 
     let parsed: iron_mcs::ConnectInitial =
         ironrdp_decode(&body).expect("ironrdp decodes our Connect-Initial");
@@ -284,7 +285,8 @@ fn our_erect_domain_and_channel_join_requests_decode_in_ironrdp() {
     // decoder parse them.
     let erect = justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(
         &mcs::encode_erect_domain_request(),
-    ));
+    ))
+    .unwrap();
     let parsed: X224<iron_mcs::McsMessage<'_>> =
         ironrdp_decode(&erect).expect("ironrdp decodes our ErectDomainRequest");
     assert!(matches!(
@@ -297,7 +299,8 @@ fn our_erect_domain_and_channel_join_requests_decode_in_ironrdp() {
 
     let join = justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(
         &mcs::encode_channel_join_request(1007, 1003).unwrap(),
-    ));
+    ))
+    .unwrap();
     let parsed: X224<iron_mcs::McsMessage<'_>> =
         ironrdp_decode(&join).expect("ironrdp decodes our ChannelJoinRequest");
     match parsed.0 {
@@ -343,7 +346,7 @@ fn our_client_info_pdu_decodes_identically_in_ironrdp() {
             reconnect_cookie: None,
         },
     };
-    let bytes = ours.encode();
+    let bytes = ours.encode().unwrap();
 
     let theirs: ironrdp_pdu::rdp::ClientInfoPdu =
         ironrdp_decode(&bytes).expect("ironrdp decodes our Client Info PDU");
@@ -429,7 +432,7 @@ fn our_client_auto_reconnect_cookie_decodes_in_ironrdp() {
         },
     };
     let theirs: ironrdp_pdu::rdp::ClientInfoPdu =
-        ironrdp_decode(&ours.encode()).expect("ironrdp decodes our Client Info PDU");
+        ironrdp_decode(&ours.encode().unwrap()).expect("ironrdp decodes our Client Info PDU");
     let mut want = [0u8; 28];
     want[0] = 28;
     want[4] = 1;
@@ -467,10 +470,11 @@ fn our_send_data_request_decodes_in_ironrdp_with_the_client_info_payload() {
             reconnect_cookie: None,
         },
     };
-    let payload = info.encode();
+    let payload = info.encode().unwrap();
     let frame = justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(
         &mcs::encode_send_data_request(1007, 1003, &payload).unwrap(),
-    ));
+    ))
+    .unwrap();
 
     let parsed: X224<iron_mcs::McsMessage<'_>> =
         ironrdp_decode(&frame).expect("ironrdp decodes our SendDataRequest");
@@ -597,7 +601,8 @@ mod server_session {
             share::STREAM_LOW,
             share::PDU_TYPE2_SHUTDOWN_DENIED,
             &[],
-        );
+        )
+        .unwrap();
         assert!(matches!(
             iron_share_data(&frame),
             ShareDataPdu::ShutdownDenied
@@ -615,7 +620,8 @@ mod server_session {
                 share::STREAM_LOW,
                 share::PDU_TYPE2_SET_ERROR_INFO,
                 &body,
-            );
+            )
+            .unwrap();
             match iron_share_data(&frame) {
                 // ironrdp keeps its code-to-u32 mapping private; its encoder writes the code back.
                 ShareDataPdu::ServerSetErrorInfo(pdu) => {
@@ -628,7 +634,7 @@ mod server_session {
 
     #[test]
     fn ironrdp_decodes_our_deactivate_all() {
-        let frame = share::encode_deactivate_all(SOURCE, SHARE_ID);
+        let frame = share::encode_deactivate_all(SOURCE, SHARE_ID).unwrap();
         assert!(matches!(
             iron_share(&frame).share_control_pdu,
             ShareControlPdu::ServerDeactivateAll(_)
@@ -670,7 +676,8 @@ mod server_session {
                 fastpath::FP_UPDATE_BITMAP,
                 fastpath::FP_FRAGMENT_SINGLE,
                 &body,
-            )]);
+            )])
+            .unwrap();
             let FastPathUpdate::Bitmap(bitmap) = iron_fast_path(&frame) else {
                 panic!("expected a bitmap update");
             };
@@ -710,7 +717,8 @@ mod server_session {
             fastpath::FP_UPDATE_PTR_NULL,
             fastpath::FP_FRAGMENT_SINGLE,
             &[],
-        )]);
+        )])
+        .unwrap();
         assert!(matches!(
             iron_fast_path(&hidden),
             FastPathUpdate::Pointer(PointerUpdateData::SetHidden)
@@ -719,7 +727,8 @@ mod server_session {
             fastpath::FP_UPDATE_PTR_DEFAULT,
             fastpath::FP_FRAGMENT_SINGLE,
             &[],
-        )]);
+        )])
+        .unwrap();
         assert!(matches!(
             iron_fast_path(&default),
             FastPathUpdate::Pointer(PointerUpdateData::SetDefault)
@@ -740,7 +749,8 @@ mod server_session {
             fastpath::FP_UPDATE_NEW_POINTER,
             fastpath::FP_FRAGMENT_SINGLE,
             &body,
-        )]);
+        )])
+        .unwrap();
         let FastPathUpdate::Pointer(PointerUpdateData::New(attribute)) = iron_fast_path(&new)
         else {
             panic!("expected a new pointer");

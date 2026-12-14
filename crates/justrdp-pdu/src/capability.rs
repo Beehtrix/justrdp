@@ -6,8 +6,9 @@
 //! Cache, Offscreen Cache, Virtual Channel, Sound, Multifragment Update, Surface Commands, Bitmap Codecs);
 //! everything else round-trips as [`CapabilitySet::Unknown`] raw bytes and is never refused.
 
-use crate::DecodeError;
 use crate::cursor::ReadCursor;
+use crate::error::u16_length;
+use crate::{DecodeError, EncodeError};
 
 /// `capabilitySetType`: General.
 pub const CAPSET_GENERAL: u16 = 0x0001;
@@ -145,6 +146,9 @@ pub const BITMAP_CACHE_REV2_MAX_CELLS: usize = 5;
 /// The most entries each revision 2 bitmap cache may hold, by cache ID (2.2.7.1.4.2).
 pub const BITMAP_CACHE_REV2_MAX_ENTRIES: [u32; BITMAP_CACHE_REV2_MAX_CELLS] =
     [600, 600, 65536, 4096, 2048];
+/// The most entries a revision 2 cache's `NumEntries` carries: 31 bits, beside the persistence
+/// bit. [`CapabilitySet::encode`] refuses more.
+pub const BITMAP_CACHE_REV2_FIELD_MAX_ENTRIES: u32 = 0x7FFF_FFFF;
 
 /// General Capability Set (TS_GENERAL_CAPABILITYSET, 2.2.7.1.1).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -531,23 +535,41 @@ pub struct BitmapCacheCellInfo {
 pub struct BitmapCacheRev2CapabilitySet {
     /// `CacheFlags` ([`PERSISTENT_KEYS_EXPECTED_FLAG`], [`ALLOW_CACHE_WAITING_LIST_FLAG`]).
     pub cache_flags: u16,
-    /// The caches in use, by cache ID; `NumCellCaches` is the length. Decoding refuses more
-    /// than [`BITMAP_CACHE_REV2_MAX_CELLS`]; encoding writes the first five.
+    /// The caches in use, by cache ID; `NumCellCaches` is the length. Decoding and
+    /// [`CapabilitySet::encode`] refuse more than [`BITMAP_CACHE_REV2_MAX_CELLS`].
     pub cells: Vec<BitmapCacheCellInfo>,
 }
 
 impl BitmapCacheRev2CapabilitySet {
-    fn encode_body(&self, out: &mut Vec<u8>) {
-        let cells = &self.cells[..self.cells.len().min(BITMAP_CACHE_REV2_MAX_CELLS)];
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        if self.cells.len() > BITMAP_CACHE_REV2_MAX_CELLS {
+            return Err(EncodeError::TooLong {
+                field: "TS_BITMAPCACHE_CAPABILITYSET_REV2.NumCellCaches",
+                len: self.cells.len(),
+                max: BITMAP_CACHE_REV2_MAX_CELLS,
+            });
+        }
+        if let Some(cell) = self
+            .cells
+            .iter()
+            .find(|c| c.entries > BITMAP_CACHE_REV2_FIELD_MAX_ENTRIES)
+        {
+            return Err(EncodeError::TooLong {
+                field: "TS_BITMAPCACHE_CELL_CACHE_INFO.NumEntries",
+                len: cell.entries as usize,
+                max: BITMAP_CACHE_REV2_FIELD_MAX_ENTRIES as usize,
+            });
+        }
         out.extend_from_slice(&self.cache_flags.to_le_bytes());
         out.push(0); // pad2
-        out.push(cells.len() as u8);
+        out.push(self.cells.len() as u8);
         for index in 0..BITMAP_CACHE_REV2_MAX_CELLS {
-            let cell = cells.get(index).copied().unwrap_or_default();
-            let info = (cell.entries & 0x7FFF_FFFF) | (u32::from(cell.persistent) << 31);
+            let cell = self.cells.get(index).copied().unwrap_or_default();
+            let info = cell.entries | (u32::from(cell.persistent) << 31);
             out.extend_from_slice(&info.to_le_bytes());
         }
         out.extend_from_slice(&[0u8; 12]); // pad3
+        Ok(())
     }
 
     fn decode_body(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
@@ -565,7 +587,7 @@ impl BitmapCacheRev2CapabilitySet {
             let info = cur.read_u32_le()?;
             if index < count {
                 cells.push(BitmapCacheCellInfo {
-                    entries: info & 0x7FFF_FFFF,
+                    entries: info & BITMAP_CACHE_REV2_FIELD_MAX_ENTRIES,
                     persistent: info & 0x8000_0000 != 0,
                 });
             }
@@ -737,20 +759,26 @@ pub const MAX_BITMAP_CODECS: usize = u8::MAX as usize;
 /// Bitmap Codecs Capability Set (TS_BITMAPCODECS_CAPABILITYSET, 2.2.7.2.10).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BitmapCodecsCapabilitySet {
-    /// The advertised codecs. The encoder writes their count modulo 256; `justrdp`'s connect
-    /// layer refuses more than [`MAX_BITMAP_CODECS`], #674.
+    /// The advertised codecs, at most [`MAX_BITMAP_CODECS`]: [`CapabilitySet::encode`] refuses
+    /// more (#704), as `justrdp`'s connect layer does (#674).
     pub codecs: Vec<BitmapCodec>,
 }
 
 impl BitmapCodecsCapabilitySet {
-    fn encode_body(&self, out: &mut Vec<u8>) {
-        out.push(self.codecs.len() as u8);
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let count = u8::try_from(self.codecs.len()).map_err(|_| EncodeError::TooLong {
+            field: "TS_BITMAPCODECS_CAPABILITYSET.bitmapCodecCount",
+            len: self.codecs.len(),
+            max: MAX_BITMAP_CODECS,
+        })?;
+        out.push(count);
         for codec in &self.codecs {
             out.extend_from_slice(&codec.guid);
             out.push(codec.id);
             out.extend_from_slice(&(codec.properties.len() as u16).to_le_bytes());
             out.extend_from_slice(&codec.properties);
         }
+        Ok(())
     }
 
     fn decode_body(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
@@ -817,7 +845,21 @@ pub enum CapabilitySet {
 
 impl CapabilitySet {
     /// Encode this set including its 4-byte header.
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    ///
+    /// Refused with [`EncodeError::TooLong`] when the set is past the 65535 bytes its
+    /// `lengthCapability` carries, a Bitmap Codecs set holds more than [`MAX_BITMAP_CODECS`]
+    /// codecs, or a revision 2 Bitmap Cache set more than [`BITMAP_CACHE_REV2_MAX_CELLS`] caches
+    /// or a cache past the 31 bits of its `NumEntries`; nothing is written then.
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let (set_type, body) = self.type_and_body()?;
+        let length = u16_length("TS_CAPS_SET.lengthCapability", set_len(&body))?;
+        out.extend_from_slice(&set_type.to_le_bytes());
+        out.extend_from_slice(&length.to_le_bytes());
+        out.extend_from_slice(&body);
+        Ok(())
+    }
+
+    fn type_and_body(&self) -> Result<(u16, Vec<u8>), EncodeError> {
         let mut body = Vec::new();
         let set_type = match self {
             CapabilitySet::General(c) => {
@@ -837,7 +879,7 @@ impl CapabilitySet {
                 CAPSET_BITMAP_CACHE
             }
             CapabilitySet::BitmapCacheRev2(c) => {
-                c.encode_body(&mut body);
+                c.encode_body(&mut body)?;
                 CAPSET_BITMAP_CACHE_REV2
             }
             CapabilitySet::Brush(c) => {
@@ -877,7 +919,7 @@ impl CapabilitySet {
                 CAPSET_SURFACE_COMMANDS
             }
             CapabilitySet::BitmapCodecs(c) => {
-                c.encode_body(&mut body);
+                c.encode_body(&mut body)?;
                 CAPSET_BITMAP_CODECS
             }
             CapabilitySet::Unknown { set_type, data } => {
@@ -885,9 +927,7 @@ impl CapabilitySet {
                 *set_type
             }
         };
-        out.extend_from_slice(&set_type.to_le_bytes());
-        out.extend_from_slice(&((body.len() + 4) as u16).to_le_bytes());
-        out.extend_from_slice(&body);
+        Ok((set_type, body))
     }
 
     /// Decode one set (header + body). The body is decoded from its own bounded cursor so a
@@ -999,25 +1039,67 @@ impl DemandActive {
 /// Encode a Confirm Active body (TS_CONFIRM_ACTIVE_PDU after the share control header).
 /// `originator_id` echoes the server's `PDUSource` (what mstsc does; the spec's fixed
 /// `0x03EA` is the same value in practice since the server is always MCS user 1002).
+///
+/// Refused with [`EncodeError::TooLong`] when `source_descriptor`, the number of
+/// `capability_sets` or their combined length is past the 65535 its 16-bit field carries, or
+/// when [`CapabilitySet::encode`] refuses a set.
 pub fn encode_confirm_active(
     originator_id: u16,
     source_descriptor: &[u8],
     capability_sets: &[CapabilitySet],
-) -> Vec<u8> {
-    let mut caps = Vec::new();
-    for set in capability_sets {
-        set.encode(&mut caps);
-    }
-    let combined = caps.len() + 4; // + numberCapabilities + pad2octets
-    let mut out = Vec::new();
+) -> Result<Vec<u8>, EncodeError> {
+    let length_source_descriptor = u16_length(
+        "TS_CONFIRM_ACTIVE_PDU.lengthSourceDescriptor",
+        source_descriptor.len(),
+    )?;
+    let number_capabilities = u16_length(
+        "TS_CONFIRM_ACTIVE_PDU.numberCapabilities",
+        capability_sets.len(),
+    )?;
+    let caps_len = sets_len(capability_sets)?;
+    let length_combined_capabilities = u16_length(
+        "TS_CONFIRM_ACTIVE_PDU.lengthCombinedCapabilities",
+        NUMBER_CAPABILITIES_AND_PAD2OCTETS_LEN + caps_len,
+    )?;
+    let mut out = Vec::with_capacity(CONFIRM_ACTIVE_FIXED_LEN + source_descriptor.len() + caps_len);
     out.extend_from_slice(&originator_id.to_le_bytes());
-    out.extend_from_slice(&(source_descriptor.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(combined as u16).to_le_bytes());
+    out.extend_from_slice(&length_source_descriptor.to_le_bytes());
+    out.extend_from_slice(&length_combined_capabilities.to_le_bytes());
     out.extend_from_slice(source_descriptor);
-    out.extend_from_slice(&(capability_sets.len() as u16).to_le_bytes());
+    out.extend_from_slice(&number_capabilities.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // pad2octets
-    out.extend_from_slice(&caps);
-    out
+    for set in capability_sets {
+        set.encode(&mut out)?;
+    }
+    Ok(out)
+}
+
+/// The length of the Confirm Active body [`encode_confirm_active`] writes for
+/// `source_descriptor` and `capability_sets`, whether or not its length fields carry it.
+///
+/// Refused as [`CapabilitySet::encode`] refuses a Bitmap Codecs set past
+/// [`MAX_BITMAP_CODECS`] codecs or a revision 2 Bitmap Cache set past its five caches or a
+/// cache's 31 bits of entries, the refusals not of a length.
+pub fn confirm_active_len(
+    source_descriptor: &[u8],
+    capability_sets: &[CapabilitySet],
+) -> Result<usize, EncodeError> {
+    Ok(CONFIRM_ACTIVE_FIXED_LEN + source_descriptor.len() + sets_len(capability_sets)?)
+}
+
+const SET_HEADER_LEN: usize = 2 + 2;
+const NUMBER_CAPABILITIES_AND_PAD2OCTETS_LEN: usize = 2 + 2;
+const CONFIRM_ACTIVE_FIXED_LEN: usize = 2 + 2 + 2 + NUMBER_CAPABILITIES_AND_PAD2OCTETS_LEN;
+
+fn set_len(body: &[u8]) -> usize {
+    SET_HEADER_LEN + body.len()
+}
+
+fn sets_len(capability_sets: &[CapabilitySet]) -> Result<usize, EncodeError> {
+    capability_sets
+        .iter()
+        .map(|set| Ok(set_len(&set.type_and_body()?.1)))
+        .sum()
 }
 
 /// The client capability sets this library can actually honor today: no drawing orders, no
@@ -1125,7 +1207,7 @@ mod tests {
             ..Default::default()
         });
         let mut out = Vec::new();
-        set.encode(&mut out);
+        set.encode(&mut out).unwrap();
         let mut cur = ReadCursor::new(&out, "order set");
         assert_eq!(CapabilitySet::decode(&mut cur).unwrap(), set);
     }
@@ -1178,7 +1260,7 @@ mod tests {
         let sets = default_client_capabilities(&sample_core());
         let mut encoded = Vec::new();
         for s in &sets {
-            s.encode(&mut encoded);
+            s.encode(&mut encoded).unwrap();
         }
         let mut cur = ReadCursor::new(&encoded, "test");
         let mut decoded = Vec::new();
@@ -1261,7 +1343,8 @@ mod tests {
             refresh_rect_support: 1,
             suppress_output_support: 1,
         })
-        .encode(&mut out);
+        .encode(&mut out)
+        .unwrap();
         assert_eq!(out.len(), 24);
         assert_eq!(&out[0..2], &CAPSET_GENERAL.to_le_bytes());
         assert_eq!(&out[2..4], &24u16.to_le_bytes());
@@ -1289,7 +1372,7 @@ mod tests {
         ];
         let mut caps = Vec::new();
         for s in &sets {
-            s.encode(&mut caps);
+            s.encode(&mut caps).unwrap();
         }
         let mut body = Vec::new();
         body.extend_from_slice(&4u16.to_le_bytes()); // lengthSourceDescriptor
@@ -1315,7 +1398,8 @@ mod tests {
             set_type: 0x0042,
             data: vec![1, 2, 3],
         }];
-        let body = encode_confirm_active(1002, b"justrdp\0", &sets);
+        let body = encode_confirm_active(1002, b"justrdp\0", &sets).unwrap();
+        assert_eq!(Ok(body.len()), confirm_active_len(b"justrdp\0", &sets));
         assert_eq!(&body[0..2], &1002u16.to_le_bytes()); // originatorId
         assert_eq!(&body[2..4], &8u16.to_le_bytes()); // lengthSourceDescriptor
         // lengthCombinedCapabilities = sets (7) + count/pad (4).
@@ -1326,6 +1410,237 @@ mod tests {
         assert_eq!(&body[18..20], &0x0042u16.to_le_bytes());
         assert_eq!(&body[20..22], &7u16.to_le_bytes());
         assert_eq!(&body[22..25], &[1, 2, 3]);
+        assert_eq!(body.len(), 25);
+    }
+
+    #[test]
+    fn confirm_active_refuses_a_source_descriptor_past_65535_bytes() {
+        let body = encode_confirm_active(1002, &vec![b'a'; 0xFFFF], &[]).unwrap();
+        assert_eq!(&body[2..4], &0xFFFFu16.to_le_bytes());
+        assert_eq!(
+            encode_confirm_active(1002, &vec![b'a'; 0x1_0000], &[]),
+            Err(EncodeError::TooLong {
+                field: "TS_CONFIRM_ACTIVE_PDU.lengthSourceDescriptor",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            })
+        );
+    }
+
+    #[test]
+    fn confirm_active_refuses_combined_capabilities_past_65535_bytes() {
+        let set = |data: usize| {
+            [CapabilitySet::Unknown {
+                set_type: 0x0042,
+                data: vec![0; data],
+            }]
+        };
+        let body = encode_confirm_active(1002, b"justrdp\0", &set(0xFFFF - 8)).unwrap();
+        assert_eq!(&body[4..6], &0xFFFFu16.to_le_bytes());
+        assert_eq!(
+            Ok(body.len()),
+            confirm_active_len(b"justrdp\0", &set(0xFFFF - 8))
+        );
+        assert_eq!(
+            encode_confirm_active(1002, b"justrdp\0", &set(0xFFFF - 7)),
+            Err(EncodeError::TooLong {
+                field: "TS_CONFIRM_ACTIVE_PDU.lengthCombinedCapabilities",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            })
+        );
+        assert_eq!(
+            confirm_active_len(b"justrdp\0", &set(0xFFFF - 7)),
+            Ok(14 + 0x1_0000),
+            "the length is measured past what the field carries"
+        );
+    }
+
+    #[test]
+    fn a_capability_set_past_its_16_bit_length_is_refused() {
+        let unknown = |data: usize| CapabilitySet::Unknown {
+            set_type: 0x0042,
+            data: vec![0; data],
+        };
+        let mut out = Vec::new();
+        unknown(0xFFFF - 4).encode(&mut out).unwrap();
+        assert_eq!(&out[2..4], &0xFFFFu16.to_le_bytes());
+        let mut cur = ReadCursor::new(&out, "test");
+        assert_eq!(
+            CapabilitySet::decode(&mut cur).unwrap(),
+            unknown(0xFFFF - 4)
+        );
+
+        let mut refused = Vec::new();
+        assert_eq!(
+            unknown(0x1_0000 - 4).encode(&mut refused),
+            Err(EncodeError::TooLong {
+                field: "TS_CAPS_SET.lengthCapability",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            })
+        );
+        assert!(refused.is_empty());
+    }
+
+    #[test]
+    fn a_codec_property_past_what_its_set_carries_is_refused_with_the_set() {
+        let codecs = |properties: usize| {
+            CapabilitySet::BitmapCodecs(BitmapCodecsCapabilitySet {
+                codecs: vec![BitmapCodec {
+                    guid: [0x11; 16],
+                    id: 1,
+                    properties: vec![0xAB; properties],
+                }],
+            })
+        };
+        // header 4, bitmapCodecCount 1, codecGUID 16, codecID 1, codecPropertiesLength 2.
+        let most = 0xFFFF - 4 - 1 - 16 - 1 - 2;
+        let mut out = Vec::new();
+        codecs(most).encode(&mut out).unwrap();
+        assert_eq!(&out[2..4], &0xFFFFu16.to_le_bytes());
+        assert_eq!(&out[22..24], &u16::try_from(most).unwrap().to_le_bytes());
+        let mut cur = ReadCursor::new(&out, "test");
+        assert_eq!(CapabilitySet::decode(&mut cur).unwrap(), codecs(most));
+
+        for properties in [most + 1, 0x1_0000] {
+            let mut refused = Vec::new();
+            assert_eq!(
+                codecs(properties).encode(&mut refused),
+                Err(EncodeError::TooLong {
+                    field: "TS_CAPS_SET.lengthCapability",
+                    len: properties + 0xFFFF - most,
+                    max: 0xFFFF,
+                })
+            );
+            assert!(refused.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_bitmap_codecs_set_past_255_codecs_is_refused() {
+        let codecs = |n| {
+            CapabilitySet::BitmapCodecs(BitmapCodecsCapabilitySet {
+                codecs: vec![
+                    BitmapCodec {
+                        guid: [0x11; 16],
+                        id: 1,
+                        properties: Vec::new(),
+                    };
+                    n
+                ],
+            })
+        };
+        let mut out = Vec::new();
+        codecs(MAX_BITMAP_CODECS).encode(&mut out).unwrap();
+        assert_eq!(out[4], 0xFF, "bitmapCodecCount");
+        let mut cur = ReadCursor::new(&out, "test");
+        assert_eq!(
+            CapabilitySet::decode(&mut cur).unwrap(),
+            codecs(MAX_BITMAP_CODECS)
+        );
+
+        let refused = EncodeError::TooLong {
+            field: "TS_BITMAPCODECS_CAPABILITYSET.bitmapCodecCount",
+            len: MAX_BITMAP_CODECS + 1,
+            max: MAX_BITMAP_CODECS,
+        };
+        let mut out = vec![0xEE];
+        assert_eq!(
+            codecs(MAX_BITMAP_CODECS + 1).encode(&mut out),
+            Err(refused.clone())
+        );
+        assert_eq!(out, [0xEE], "nothing is written");
+        let sets = [codecs(MAX_BITMAP_CODECS + 1)];
+        assert_eq!(
+            encode_confirm_active(1002, b"justrdp\0", &sets),
+            Err(refused.clone())
+        );
+        assert_eq!(confirm_active_len(b"justrdp\0", &sets), Err(refused));
+    }
+
+    #[test]
+    fn a_bitmap_cache_rev2_set_past_its_fields_is_refused() {
+        let rev2 = |cells: Vec<BitmapCacheCellInfo>| {
+            CapabilitySet::BitmapCacheRev2(BitmapCacheRev2CapabilitySet {
+                cache_flags: PERSISTENT_KEYS_EXPECTED_FLAG,
+                cells,
+            })
+        };
+        let cell = |entries, persistent| BitmapCacheCellInfo {
+            entries,
+            persistent,
+        };
+        let full = rev2(vec![
+            cell(0x7FFF_FFFF, true),
+            cell(600, false),
+            cell(0x7FFF_FFFF, false),
+            cell(1, true),
+            cell(2048, true),
+        ]);
+        let mut out = Vec::new();
+        full.encode(&mut out).unwrap();
+        assert_eq!(out[7], 5, "NumCellCaches");
+        let mut cur = ReadCursor::new(&out, "test");
+        assert_eq!(CapabilitySet::decode(&mut cur).unwrap(), full);
+
+        let refusals = [
+            (
+                rev2(vec![cell(1, false); BITMAP_CACHE_REV2_MAX_CELLS + 1]),
+                EncodeError::TooLong {
+                    field: "TS_BITMAPCACHE_CAPABILITYSET_REV2.NumCellCaches",
+                    len: BITMAP_CACHE_REV2_MAX_CELLS + 1,
+                    max: BITMAP_CACHE_REV2_MAX_CELLS,
+                },
+            ),
+            (
+                rev2(vec![cell(1, true), cell(0x8000_0000, false)]),
+                EncodeError::TooLong {
+                    field: "TS_BITMAPCACHE_CELL_CACHE_INFO.NumEntries",
+                    len: 0x8000_0000,
+                    max: 0x7FFF_FFFF,
+                },
+            ),
+        ];
+        for (set, refused) in refusals {
+            let mut out = vec![0xEE];
+            assert_eq!(set.encode(&mut out), Err(refused.clone()));
+            assert_eq!(out, [0xEE], "nothing is written");
+            let sets = [set];
+            assert_eq!(
+                encode_confirm_active(1002, b"justrdp\0", &sets),
+                Err(refused.clone())
+            );
+            assert_eq!(confirm_active_len(b"justrdp\0", &sets), Err(refused));
+        }
+    }
+
+    #[test]
+    fn confirm_active_refuses_more_than_65535_capability_sets() {
+        let sets = |n| {
+            vec![
+                CapabilitySet::Unknown {
+                    set_type: 0x0042,
+                    data: Vec::new()
+                };
+                n
+            ]
+        };
+        assert!(matches!(
+            encode_confirm_active(1002, b"justrdp\0", &sets(0xFFFF)),
+            Err(EncodeError::TooLong {
+                field: "TS_CONFIRM_ACTIVE_PDU.lengthCombinedCapabilities",
+                ..
+            })
+        ));
+        assert_eq!(
+            encode_confirm_active(1002, b"justrdp\0", &sets(0x1_0000)),
+            Err(EncodeError::TooLong {
+                field: "TS_CONFIRM_ACTIVE_PDU.numberCapabilities",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            })
+        );
     }
 
     /// Issue #357: the four cache sets the default used to send raw are typed, and encode to
@@ -1363,13 +1678,14 @@ mod tests {
         ] {
             assert!(sets.contains(&set), "the default carries {set:?}");
             let mut typed = Vec::new();
-            set.encode(&mut typed);
+            set.encode(&mut typed).unwrap();
             let mut raw = Vec::new();
             CapabilitySet::Unknown {
                 set_type,
                 data: vec![0; body_len],
             }
-            .encode(&mut raw);
+            .encode(&mut raw)
+            .unwrap();
             assert_eq!(typed, raw, "{set_type:#06x}");
         }
     }
@@ -1395,7 +1711,7 @@ mod tests {
             }),
         ] {
             let mut out = Vec::new();
-            set.encode(&mut out);
+            set.encode(&mut out).unwrap();
             let mut cur = ReadCursor::new(&out, "test");
             assert_eq!(CapabilitySet::decode(&mut cur).unwrap(), set);
             assert_eq!(cur.remaining(), 0);
@@ -1427,7 +1743,9 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        CapabilitySet::Sound(sound.clone()).encode(&mut out);
+        CapabilitySet::Sound(sound.clone())
+            .encode(&mut out)
+            .unwrap();
         assert_eq!(out, [0x0C, 0x00, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00]);
     }
 
@@ -1436,7 +1754,7 @@ mod tests {
         for sound_flags in [0x0000u16, SOUND_FLAG_BEEPS, 0x8001] {
             let set = CapabilitySet::Sound(SoundCapabilitySet { sound_flags });
             let mut out = Vec::new();
-            set.encode(&mut out);
+            set.encode(&mut out).unwrap();
             let mut cur = ReadCursor::new(&out, "test");
             assert_eq!(CapabilitySet::decode(&mut cur).unwrap(), set);
             assert_eq!(cur.remaining(), 0);
@@ -1459,7 +1777,8 @@ mod tests {
         CapabilitySet::SurfaceCommands(SurfaceCommandsCapabilitySet {
             cmd_flags: SURFCMDS_SET_SURFACE_BITS | SURFCMDS_FRAME_MARKER,
         })
-        .encode(&mut out);
+        .encode(&mut out)
+        .unwrap();
         assert_eq!(
             out,
             [
@@ -1470,7 +1789,8 @@ mod tests {
         CapabilitySet::MultifragmentUpdate(MultifragmentUpdateCapabilitySet {
             max_request_size: 0x0011_0000,
         })
-        .encode(&mut out);
+        .encode(&mut out)
+        .unwrap();
         assert_eq!(out, [0x1A, 0x00, 0x08, 0x00, 0x00, 0x00, 0x11, 0x00]);
 
         // A server's reserved field is read past, not kept.
